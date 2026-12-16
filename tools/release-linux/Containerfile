@@ -51,13 +51,15 @@ RUN curl -fsSL https://github.com/libsdl-org/SDL/releases/download/release-$SDL/
 RUN curl -fsSL https://github.com/libsdl-org/SDL_ttf/releases/download/release-$TTF/SDL3_ttf-$TTF.tar.gz | tar xz \
     && cmake -S SDL3_ttf-$TTF -B ttf -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DSDLTTF_VENDORED=OFF \
     && cmake --build ttf && cmake --install ttf && rm -rf ttf SDL3_ttf-$TTF
-# ffmpeg with only what joyride reads: Smacker (the intro) and JPEG (a menu
-# picture, delta.jpg), from files
+# ffmpeg with only what joyride reads: Smacker (GTA's intro), Bink (GTA2's,
+# its sound through libswresample) and JPEG (a menu picture, delta.jpg),
+# from files
 RUN curl -fsSL https://ffmpeg.org/releases/ffmpeg-$FFMPEG.tar.xz | tar xJ \
     && cd ffmpeg-$FFMPEG && ./configure --prefix=/usr/local --enable-shared --disable-static --disable-programs --disable-doc \
         --disable-everything --enable-protocol=file \
-        --enable-demuxer=smacker,image2,mjpeg --enable-decoder=smackvid,smackaud,mjpeg --enable-parser=mjpeg \
-        --disable-avdevice --disable-swresample --disable-swscale --disable-avfilter --disable-network --disable-autodetect \
+        --enable-demuxer=smacker,bink,image2,mjpeg \
+        --enable-decoder=smackvid,smackaud,bink,binkaudio_rdft,binkaudio_dct,mjpeg --enable-parser=mjpeg \
+        --enable-swresample --disable-avdevice --disable-swscale --disable-avfilter --disable-network --disable-autodetect \
     && make -j"$(nproc)" && make install && cd .. && rm -rf ffmpeg-$FFMPEG
 RUN ldconfig
 

@@ -13,10 +13,10 @@ root="$(cd "$(dirname "$0")/../.." && pwd)"
 image=joyride-release-linux
 out="$root/build-release-linux"
 
-podman image exists "$image" || podman build -t "$image" -f "$root/tools/release-linux/Containerfile" "$root/tools"
+podman build -t "$image" -f "$root/tools/release-linux/Containerfile" "$root/tools"   # (its layers cached: quick unless changed)
 
 mkdir -p "$out/shaders"
-for s in fullscreen.vert texfilter.frag hwquad.vert hwquad.frag composite.frag map.frag; do
+for s in fullscreen.vert texfilter.frag hwquad.vert hwquad.frag composite.frag map.frag d3d.vert d3d.frag overlay.frag; do
     glslc -O -mfmt=c -o "$out/shaders/$s.h" "$root/shaders/$s"
 done
 

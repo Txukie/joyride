@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # joyride's AppImage: the launcher, and all a player's machine needs to make
-# joyride from their own copy of GTA with nothing installed. Nothing of the
+# joyride from their own copy of GTA or GTA2 with nothing installed. Nothing of the
 # game is in it: joyride's runtime comes prebuilt, without the generated
 # code, which the launcher makes on the player's machine (tools/lift.sh)
 # and links to it (tools/link_game.py) with the compiler carried here.
@@ -120,7 +120,7 @@ cat > "$A/usr/share/applications/joyride.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=joyride
-Comment=Grand Theft Auto, London 1969 and 1961, recompiled
+Comment=Grand Theft Auto, London 1969 and 1961, and GTA2, recompiled
 Exec=joyride-launcher
 Icon=joyride
 Terminal=false
@@ -132,7 +132,7 @@ EOF
 echo "== libraries, Qt, the AppImage"
 libs=()
 linked=()
-for l in libSDL3_ttf.so libSDL3.so libavformat.so libavcodec.so libavutil.so; do   # by the name programs load them by
+for l in libSDL3_ttf.so libSDL3.so libavformat.so libavcodec.so libswresample.so libavutil.so; do   # by the name programs load them by
     at="$(gcc -print-file-name="$l")"                     # wherever this system has it: GCC's paths,
     case "$at" in */*) ;; *) at="$(ldconfig -p | awk -v n="$l" '$1 == n { print $NF; exit }')";; esac   # else the loader's (/usr/local/lib)
     at="$(readlink -f "$at")"

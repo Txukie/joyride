@@ -42,9 +42,11 @@ PKG_CONFIG_LIBDIR="$ff/lib/pkgconfig" PKG_CONFIG_SYSROOT_DIR="$msys" \
 cmake -S "$root" -B "$work/runtime" -G Ninja -DCMAKE_BUILD_TYPE=Release -DJOYRIDE_RUNTIME_ONLY=ON -DJOYRIDE_RELEASE=ON \
       -DCMAKE_TOOLCHAIN_FILE="$root/cmake/mingw-w64.cmake" -DCMAKE_PREFIX_PATH="$sdl;$ttf" -DJOYRIDE_WITH_FFMPEG=ON \
       -DPKG_CONFIG_EXECUTABLE="$(command -v pkg-config)" >/dev/null
-cmake --build "$work/runtime" --target joyride_runtime win32hle joyride_compat joyride_icon
+cmake --build "$work/runtime" --target joyride_runtime win32hle joyride_compat joyride_icon joyride_manifest
 cp "$work/runtime/"lib{joyride_runtime,win32hle,joyride_compat}.a "$R/"
 cp "$work/runtime/CMakeFiles/joyride_icon.dir/src/compat/win/joyride.rc.res" "$R/joyride_icon.o"   # joyride.exe's icon (a COFF object)
+mkdir -p "$R/manifest"                                     # its manifest, in place of gcc's own (-B, below)
+cp "$work/runtime/manifest/default-manifest.o" "$R/manifest/"
 if x86_64-w64-mingw32-nm --defined-only "$R"/*.a 2>/dev/null | grep -qE ' sub_[0-9A-F]{8}$'; then
     echo "the runtime has generated game code in it: not packaged"; exit 1
 fi
@@ -97,9 +99,9 @@ rm -rf "$work/winlibs"
 
 # ffmpeg's import libraries, and its DLLs with theirs, followed through
 # their imports (what Windows has itself is not in MSYS2's bin, so stops)
-cp "$ff"/lib/lib{avformat,avcodec,avutil}.dll.a "$R/"
+cp "$ff"/lib/lib{avformat,avcodec,swresample,avutil}.dll.a "$R/"
 mkdir -p "$R/dll"
-todo="$(cd "$ff/bin" && ls avformat-*.dll avcodec-*.dll avutil-*.dll)"
+todo="$(cd "$ff/bin" && ls avformat-*.dll avcodec-*.dll swresample-*.dll avutil-*.dll)"
 while [ -n "$todo" ]; do
     next=""
     for d in $todo; do
@@ -119,10 +121,10 @@ cat > "$R/link.json" <<EOF
 { "exe": "joyride.exe",
   "cflags": ["-Dweak=selectany", "-fcommon"],
   "libs": ["joyride_icon.o", "libjoyride_runtime.a", "libwin32hle.a", "libjoyride_compat.a", "libSDL3_ttf.dll.a", "libSDL3.dll.a",
-           "libavformat.dll.a", "libavcodec.dll.a", "libavutil.dll.a",
+           "libavformat.dll.a", "libavcodec.dll.a", "libswresample.dll.a", "libavutil.dll.a",
            "-lws2_32", "-lwinmm", "-lm", "-lkernel32", "-luser32", "-lgdi32", "-lshell32", "-lole32", "-loleaut32",
            "-luuid", "-ladvapi32"],
-  "ldflags": [],
+  "ldflags": ["-B{rt}/manifest/"],
   "beside": [${beside%, }] }
 EOF
 

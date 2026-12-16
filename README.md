@@ -1,8 +1,9 @@
 # joyride
 
-A static recompilation of the Windows release of *Grand Theft Auto*
-(DMA Design / BMG Interactive) into portable C++, running on a modern
-SDL3 platform layer (SDL_GPU for rendering: Vulkan, Metal or Direct3D 12).
+A static recompilation of the Windows releases of *Grand Theft Auto*
+(DMA Design / BMG Interactive) and *Grand Theft Auto 2* (DMA Design /
+Rockstar Games) into portable C, running on a modern SDL3 platform layer
+(SDL_GPU for rendering: Vulkan, Metal or Direct3D 12).
 
 > **No game code or data is included in this repository.** You need your own
 > copy of the game. The original executable is read at build time from your
@@ -24,6 +25,9 @@ with it switched off; joyride turns it back on (`JOYRIDE_NO_INTRO=1` keeps it
 off, any key skips it).
 
 Network play works between joyride instances (see below).
+
+**GTA2 plays too**, from the Steam release (the 2004 Rockstar Classics
+build): see [GTA2](#gta2) below.
 
 ### Settings (F1)
 
@@ -258,6 +262,30 @@ the next model the city has (all but the tank). See
 | F11, Alt+Enter | fullscreen |
 | Esc | the pause menu in play (Quit there ends the level, after the game's question); in the menus, back |
 
+## GTA2
+
+`gta2.exe` is lifted with the two libraries it draws with (`d3ddll.dll`,
+`Dmavideo.dll`), each at its own base, into one program (`tools/lift.py`).
+Their Direct3D 6 drawing runs on the GPU at the window's size
+(`src/hle/d3d_sdlgpu.c`), the Bink intro plays through ffmpeg, and the
+game keeps its own saves, menus and missions.
+
+What joyride adds, in the same F1 settings (L3+R3):
+
+* **Any screen size**, wide ones shown wider rather than cut (the game's
+  own HUD and mission text kept on screen), zoom on the d-pad (or +/-).
+* **Frame rate** 30 (the game's own), 60 or 120: frames drawn between the
+  game's steps, its logic kept at its 30 a second.
+* **Textures** bilinear or sharp, **V-Sync**, the game's **language**
+  (those it has), and its built-in **cheats** as switches.
+* **Controllers**: the modern twin-stick scheme (progressive triggers in
+  cars) or the game's own tank controls; the radio on the d-pad (or F2/F3),
+  the city map on Back (or M), a pause menu on Start (or Esc).
+
+Its saves, maps and settings for itself are kept apart from GTA's
+(`overlay-gta2`, `maps-gta2`). `tools/gta2-log.sh` plays it with a record
+of each step and a line a second of timings, for reports.
+
 ## Approach
 
 1. **Load** `WINO/Grand Theft Auto.exe` (PE32, MSVC 6, Nov 2002) — the build
@@ -288,9 +316,10 @@ The launcher downloads nothing: every game comes from a copy you own.
   taken from the audio tracks), an ISO, or the mounted disc.
 * **GTA: London 1961** — from your copy of its installer, `GTAL1961.EXE`.
   Needs London 1969.
-* **Grand Theft Auto 2** — listed, not playable yet.
-* **Prepare joyride** runs `tools/lift.sh` on your GTA executable and the
-  build (once, a few minutes); **Settings** edits the same
+* **Grand Theft Auto 2** — a Steam copy it finds, or the folder it is
+  installed in.
+* **Prepare joyride** runs `tools/lift.py` on each installed game's
+  executable and the build (a few minutes, again after an update); **Settings** edits the same
   `joyride.cfg` as the in-game F1 menu; **Play** starts the game.
 
 London runs on the same recompiled 2002 executable: its files go over GTA's
@@ -353,6 +382,11 @@ mkdir -p game_data && cp -r "<your install>/WINO" game_data/
 tools/lift.sh        # writes the generated C to gen/ (never committed)
 cmake -S . -B build -G Ninja && cmake --build build
 build/joyride "<your install>"   # the folder holding WINO/ and GTADATA/
+
+# GTA2: its own generated code and build
+.venv/bin/python tools/lift.py "<GTA2 folder>/gta2.exe"     # -> gen/gta2
+cmake -S . -B build-gta2 -G Ninja -DJOYRIDE_GEN_DIR=$PWD/gen/gta2/recomp && cmake --build build-gta2
+build-gta2/joyride "<GTA2 folder>"
 ```
 
 Nothing in the install is modified: saves, settings and the registry go to
@@ -376,6 +410,7 @@ The game data is identical between the original CD, the Steam release and the
 | --- | --- | --- |
 | Steam / Rockstar Classics (2002) | **`WINO/Grand Theft Auto.exe`** | `Music/Track1–10.wav` |
 | Original CD (1997) | data only (its 1997 exe is not the target) | CD audio tracks 2–11 |
+| GTA2: Steam / Rockstar Classics (2004) | **`gta2.exe`**, `d3ddll.dll`, `Dmavideo.dll` | `data/Audio` |
 
 ## License
 
