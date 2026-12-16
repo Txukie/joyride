@@ -17,7 +17,8 @@ class Backend : public QObject {
     Q_PROPERTY(QString log READ log NOTIFY logChanged)
     Q_PROPERTY(QString lastError READ lastError NOTIFY busyChanged)
     Q_PROPERTY(bool joyrideReady READ joyrideReady NOTIFY changed)
-    Q_PROPERTY(QStringList steamInstalls READ steamInstalls NOTIFY changed)
+    Q_PROPERTY(QStringList steamInstalls READ steamInstalls NOTIFY changed)   // GTA's
+    Q_PROPERTY(bool canPrepare READ canPrepare NOTIFY changed)                 // GTA or GTA2 installed
     Q_PROPERTY(QString homeDir READ homeDir CONSTANT)
     Q_PROPERTY(bool playing READ playing NOTIFY playingChanged)
     Q_PROPERTY(QString version READ version CONSTANT)
@@ -32,8 +33,11 @@ public:
     double progress() const { return progress_; }
     QString log() const { return log_.join('\n'); }
     QString lastError() const { return error_; }
-    bool joyrideReady() const;
+    bool joyrideReady() const;                                      // every installed game's joyride made
+    bool canPrepare() const;
     QStringList steamInstalls() const;
+    Q_INVOKABLE QStringList steamInstallsFor(const QString &id) const;   // gta1, gta2
+    Q_INVOKABLE bool ready(const QString &id) const;                // this game's joyride made (London: GTA's)
     QString homeDir() const;
     bool playing() const { return playing_; }
     QString version() const { return QStringLiteral(JOYRIDE_VERSION); }
@@ -41,7 +45,7 @@ public:
 
     Q_INVOKABLE void installFrom(const QString &id, const QString &path);
     Q_INVOKABLE void uninstall(const QString &id);
-    Q_INVOKABLE void prepare();                                     // build joyride from GTA's executable
+    Q_INVOKABLE void prepare();                                     // build joyride from each installed game's executable
     Q_INVOKABLE void play(const QString &id);
     Q_INVOKABLE void cancel();
     Q_INVOKABLE void clearError();
@@ -67,6 +71,7 @@ private:
     void begin(const QString &task);
     void end(bool ok, const QString &message);
     void addLog(const QString &line);
+    void setError(const QString &message);
     void setProgress(double p);
     void runInstall(const QString &id, const QString &path);
     void runSteps();                                                // prepare()'s commands, one after another
@@ -78,12 +83,15 @@ private:
     QString compiler() const;                                       // its C compiler
     QProcessEnvironment toolEnv() const;                            // its libraries, Python and compiler
     QString python() const;                                         // the tools' Python
-    QString joyrideBinary() const;
+    QString joyrideBinary(const QString &base) const;               // gta1's or gta2's program
+    QString stampPath(const QString &base) const;                   // the version it was made at
+    QString sourceStamp() const;                                    // the source's version, "" outside a release
     QString cfgPath() const;
     QMap<QString, QString> readCfg() const;
 
     QProcess *proc_ = nullptr;
     QList<QPair<QString, QStringList>> steps_;
+    QStringList made_;                                              // the games prepare() makes
     QString task_, error_;
     QStringList log_;
     double progress_ = 0;

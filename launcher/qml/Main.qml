@@ -97,7 +97,7 @@ ApplicationWindow {
             property string title: ""
             function startAction() {
                 var g = backend.games[cards.currentIndex]
-                if (g && g.installed && g.playable && backend.joyrideReady) backend.play(g.id)
+                if (g && g.installed && g.playable && g.ready) backend.play(g.id)
             }
             id: home
             // the cards shorter where the window is: the controls below keep their room
@@ -173,7 +173,7 @@ ApplicationWindow {
                         id: prepBtn
                         text: backend.joyrideReady ? "Rebuild joyride" : "Prepare joyride"
                         primary: !backend.joyrideReady
-                        enabled: gameById("gta1") && gameById("gta1").installed
+                        enabled: backend.canPrepare
                         KeyNavigation.up: cards
                         KeyNavigation.left: controlsBtn
                         onClicked: backend.prepare()
@@ -185,9 +185,9 @@ ApplicationWindow {
                         font.pixelSize: 17
                         text: backend.joyrideReady
                               ? "joyride is ready. Choose a game and play."
-                              : (gameById("gta1") && gameById("gta1").installed)
-                                ? "joyride is made on this computer from GTA's own program: choose “Prepare joyride” (it takes a few minutes, once)."
-                                : "Start with Grand Theft Auto: install it, then prepare joyride."
+                              : backend.canPrepare
+                                ? "joyride is made on this computer from each game's own program: choose “Prepare joyride” (a few minutes, once for each new version)."
+                                : "Start with Grand Theft Auto or GTA2: install it, then prepare joyride."
                     }
                 }
             }
@@ -227,6 +227,7 @@ ApplicationWindow {
                           !gp.game.needsMet ? "Needs " + gp.game.needsTitle + " installed first." :
                           gp.gameId === "london1969" ? "Install it from your own disc: a BIN/CUE or ISO image, or the disc itself." :
                           gp.gameId === "london1961" ? "Install it from your copy of its installer, GTAL1961.EXE." :
+                          gp.gameId === "gta2" ? "Install it from your own copy: a Steam install, or the folder it is installed in." :
                           "Install it from your own copy: a Steam install, an install folder or the 2002 installer."
                 }
                 ColumnLayout {
@@ -238,24 +239,24 @@ ApplicationWindow {
                         text: "Play"
                         primary: true
                         visible: gp.game && gp.game.installed && gp.game.playable
-                        enabled: backend.joyrideReady
+                        enabled: gp.game && gp.game.ready
                         KeyNavigation.down: steamRepeater.count ? steamRepeater.itemAt(0) : fileBtn
                         onClicked: backend.play(gp.gameId)
                     }
                     Text {
-                        visible: playBtn.visible && !backend.joyrideReady
+                        visible: playBtn.visible && !(gp.game && gp.game.ready)
                         text: "Prepare joyride first (on the home page)."
                         color: win.dim
                         font.pixelSize: 16
                     }
                     Repeater {
                         id: steamRepeater
-                        model: gp.gameId === "gta1" ? backend.steamInstalls : []
+                        model: gp.gameId === "gta1" || gp.gameId === "gta2" ? backend.steamInstallsFor(gp.gameId) : []
                         BigButton {
                             text: "Use the Steam copy (" + modelData + ")"
                             KeyNavigation.up: index > 0 ? steamRepeater.itemAt(index - 1) : playBtn
                             KeyNavigation.down: index + 1 < steamRepeater.count ? steamRepeater.itemAt(index + 1) : fileBtn
-                            onClicked: backend.installFrom("gta1", modelData)
+                            onClicked: backend.installFrom(gp.gameId, modelData)
                         }
                     }
                     BigButton {

@@ -13,7 +13,14 @@
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QKeyEvent>
+#include <QDateTime>
+#include <QMutex>
+#include <QSysInfo>
 #include <QTimer>
+
+#include "../core/games.h"
+
+#include <cstdio>
 
 // The desktop knows an application by its .desktop file: without one the
 // portal refuses the app ID ("App info not found for 'joyride'") and
@@ -59,6 +66,46 @@ static void install_desktop_entry() {
     }
 }
 
+// The launcher's log, for when it goes wrong on someone else's computer:
+// joyride's data folder/launcher.log, this run's (the one before kept as
+// launcher.old.log). What the task screen shows goes in it, the errors, and
+// Qt's and QML's own warnings. The folder is found as games.cpp's dataRoot()
+// finds it, but through Qt; both are written down, as a check that they
+// agree (a user name beyond ASCII once broke the second, games.h).
+static QFile g_log;
+static QMutex g_log_lock;
+static QString log_dir() {
+    QString xdg = qEnvironmentVariable("XDG_DATA_HOME");
+    if (!xdg.isEmpty()) return xdg + "/joyride";
+#ifdef _WIN32
+    QString local = qEnvironmentVariable("LOCALAPPDATA");
+    if (!local.isEmpty()) return QDir::fromNativeSeparators(local) + "/joyride";
+#endif
+    return QDir::homePath() + "/.local/share/joyride";
+}
+static void log_message(QtMsgType type, const QMessageLogContext &, const QString &msg) {
+    static const char *kind[] = { "", "warning: ", "critical: ", "fatal: ", "" };   // debug, warning, critical, fatal, info
+    QString line = QDateTime::currentDateTime().toString("HH:mm:ss ") + kind[type <= QtInfoMsg ? type : 0] + msg + "\n";
+    QByteArray b = line.toUtf8();
+    QMutexLocker lock(&g_log_lock);
+    std::fwrite(b.constData(), 1, (size_t)b.size(), stderr);
+    if (g_log.isOpen()) g_log.write(b), g_log.flush();
+}
+static void open_log() {
+    QString dir = log_dir();
+    QDir().mkpath(dir);
+    QFile::remove(dir + "/launcher.old.log");
+    QFile::rename(dir + "/launcher.log", dir + "/launcher.old.log");
+    g_log.setFileName(dir + "/launcher.log");
+    if (!g_log.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate))
+        std::fprintf(stderr, "joyride launcher: cannot write %s\n", qPrintable(g_log.fileName()));
+    qInstallMessageHandler(log_message);
+    qInfo().noquote() << "joyride launcher" << JOYRIDE_VERSION << QDateTime::currentDateTime().toString(Qt::ISODate);
+    qInfo().noquote() << "system:" << QSysInfo::prettyProductName() << QSysInfo::currentCpuArchitecture();
+    qInfo().noquote() << "launcher:" << QCoreApplication::applicationFilePath();
+    qInfo().noquote() << "data folder:" << dir << "(as the launcher's games code has it:" << QString::fromStdString(jl::dataRoot()) + ")";
+}
+
 int main(int argc, char **argv) {
     // from an AppImage: Qt's plugins and QML modules are the ones it carries
     // (its qt.conf is not always found, by where Qt takes the program to be)
@@ -68,6 +115,7 @@ int main(int argc, char **argv) {
         if (qEnvironmentVariableIsEmpty("QML_IMPORT_PATH")) qputenv("QML_IMPORT_PATH", appdir + "/usr/qml");
     }
     QGuiApplication app(argc, argv);
+    open_log();
     if (qEnvironmentVariableIsEmpty("JOYRIDE_LAUNCHER_SHOT")) install_desktop_entry();   // (Windows: needs the app's path)
     app.setApplicationName("joyride");
     app.setOrganizationName("joyride");

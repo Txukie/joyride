@@ -58,7 +58,7 @@ static std::string sibling(const fs::path &first, int n) {
 
 bool Is5Cab::open(const std::string &path) {
     files_.clear(), vols_.clear();
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(fs::path(path), std::ios::binary);   // (a path, not a string: on Windows a string opens by the code page)
     if (!in) { err_ = "cannot open " + path; return false; }
     std::vector<uint8_t> head(0x40);
     in.read((char *)head.data(), (std::streamsize)head.size());
@@ -78,7 +78,7 @@ bool Is5Cab::open(const std::string &path) {
     for (int n = 1;; n++) {                              // the volumes
         std::string p = n == 1 ? path : sibling(path, n);
         if (p.empty()) break;
-        std::ifstream v(p, std::ios::binary);
+        std::ifstream v(fs::path(p), std::ios::binary);
         std::vector<uint8_t> h(0x40);
         v.read((char *)h.data(), (std::streamsize)h.size());
         if (!v || u32(h, 0) != 0x28635349) { err_ = p + " is not a cabinet volume"; return false; }
@@ -114,7 +114,7 @@ bool Is5Cab::open(const std::string &path) {
 }
 
 bool Is5Cab::bytes(const Volume &v, uint32_t offset, uint32_t n, std::vector<uint8_t> &out) {
-    std::ifstream in(v.path, std::ios::binary);
+    std::ifstream in(fs::path(v.path), std::ios::binary);
     size_t at = out.size();
     out.resize(at + n);
     in.seekg(offset);

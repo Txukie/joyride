@@ -4,7 +4,7 @@
 # code first:
 #   cmake -S launcher -B build-launcher -G Ninja && cmake --build build-launcher
 cmake_minimum_required(VERSION 3.21)
-project(joyride_launcher VERSION 1.0 LANGUAGES CXX)
+project(joyride_launcher VERSION 2.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -50,7 +50,7 @@ if(Qt6_FOUND AND SDL3_FOUND)
     endif()
     qt_add_qml_module(joyride-launcher
         URI JoyrideLauncher
-        VERSION 1.0
+        VERSION 2.0
         ${JOYRIDE_QML_OPTS}
         QML_FILES qml/Main.qml qml/BigButton.qml qml/GameCard.qml)
     # joyride's own art (art/, made by tools/art.py): the background, the icon

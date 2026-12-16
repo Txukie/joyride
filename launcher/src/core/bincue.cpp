@@ -35,7 +35,7 @@ static std::string beside(const fs::path &cue, const std::string &name) {
 
 bool CueSheet::open(const std::string &cuePath) {
     tracks_.clear();
-    std::ifstream in(cuePath);
+    std::ifstream in{ fs::path(cuePath) };               // (a path, not a string: on Windows a string opens by the code page)
     if (!in) { err_ = "cannot open " + cuePath; return false; }
     std::string line, file;
     while (std::getline(in, line)) {
@@ -84,8 +84,8 @@ bool CueSheet::open(const std::string &cuePath) {
 bool CueSheet::writeDataTrack(const std::string &isoPath) {
     for (auto &t : tracks_) {
         if (t.audio) continue;
-        std::ifstream in(t.file, std::ios::binary);
-        std::ofstream out(isoPath, std::ios::binary);
+        std::ifstream in(fs::path(t.file), std::ios::binary);
+        std::ofstream out(fs::path(isoPath), std::ios::binary);
         if (!in || !out) { err_ = "cannot copy the data track to " + isoPath; return false; }
         in.seekg(t.start * t.sectorSize);
         std::vector<char> s(t.sectorSize);
@@ -103,8 +103,8 @@ static void le16(std::ofstream &o, uint16_t v) { char b[2] = { (char)v, (char)(v
 bool CueSheet::writeAudioTrack(int number, const std::string &wavPath) {
     for (auto &t : tracks_) {
         if (t.number != number || !t.audio) continue;
-        std::ifstream in(t.file, std::ios::binary);
-        std::ofstream out(wavPath, std::ios::binary);
+        std::ifstream in(fs::path(t.file), std::ios::binary);
+        std::ofstream out(fs::path(wavPath), std::ios::binary);
         if (!in || !out) { err_ = "cannot write " + wavPath; return false; }
         uint32_t bytes = (uint32_t)(t.length * 2352);
         out.write("RIFF", 4), le32(out, 36 + bytes), out.write("WAVEfmt ", 8);

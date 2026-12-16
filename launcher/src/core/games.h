@@ -19,6 +19,16 @@ struct GameInfo {
 const std::vector<GameInfo> &games();
 const GameInfo *game(const std::string &id);
 
+// Text: UTF-8 throughout, paths too (std::filesystem takes a std::string as
+// UTF-8 on Windows as well, MinGW's). What comes from Windows' "ANSI" calls
+// (getenv, the A functions, a narrow fopen) is in the system's code page
+// instead: é in it is an invalid UTF-8 path (std::filesystem throws), and a
+// name the code page lacks is ????. So none of those: these instead.
+std::string env(const char *name);                     // an environment variable, "" if unset
+#ifdef _WIN32
+std::string utf8(const wchar_t *w);
+#endif
+
 // ~/.local/share/joyride (XDG_DATA_HOME), its games/ folder
 std::string dataRoot();
 std::string gameDir(const std::string &id);
@@ -27,7 +37,9 @@ std::string gameDir(const std::string &id);
 std::string playDir(const std::string &id);
 bool installed(const std::string &id);
 // GTA installs in Steam's libraries (libraryfolders.vdf), to offer
-std::vector<std::string> steamGtaInstalls();
+std::vector<std::string> steamGtaInstalls();           // GTA's (steamInstalls("gta1"))
+std::vector<std::string> steamInstalls(const std::string &id);   // gta1 or gta2: Steam's copies of it
+std::string gameExe(const std::string &id);            // the program joyride is made from (gta1, gta2), "" if not installed
 
 // The 2002 executable joyride is a recompilation of
 extern const char *const kGtaExeSha1;

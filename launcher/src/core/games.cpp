@@ -42,13 +42,14 @@ namespace fs = std::filesystem;
 namespace jl {
 
 const char *const kGtaExeSha1 = "d36976d66599cd649bf24f8ccd45bda84c0ee3f8";
+const char *const kGta2ExeSha1 = "646e1d479fa2aea12b3ff448fa23f6362f9e012f";   // Steam's, Rockstar Classics' (2004)
 
 const std::vector<GameInfo> &games() {
     static const std::vector<GameInfo> g = {
         { "gta1", "Grand Theft Auto", "1997 \xc2\xb7 Liberty City, San Andreas, Vice City", "", true },
         { "london1969", "GTA: London 1969", "Mission Pack #1 \xc2\xb7 1999", "gta1", true },
         { "london1961", "GTA: London 1961", "Mission Pack #2 \xc2\xb7 1999", "london1969", true },
-        { "gta2", "Grand Theft Auto 2", "1999 \xc2\xb7 coming later", "", false },
+        { "gta2", "Grand Theft Auto 2", "1999 \xc2\xb7 Anywhere City", "", true },
     };
     return g;
 }
@@ -59,15 +60,35 @@ const GameInfo *game(const std::string &id) {
     return nullptr;
 }
 
+#ifdef _WIN32
+std::string utf8(const wchar_t *w) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return "";
+    std::string s((size_t)n - 1, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
+    return s;
+}
+#endif
+std::string env(const char *name) {
+#ifdef _WIN32
+    std::wstring w(name, name + std::strlen(name));       // the names are ASCII
+    const wchar_t *v = _wgetenv(w.c_str());
+    return v ? utf8(v) : "";
+#else
+    const char *v = std::getenv(name);
+    return v ? v : "";
+#endif
+}
+
 // joyride's data: XDG_DATA_HOME/joyride; on Windows %LOCALAPPDATA%\joyride
 // (where the game itself keeps it, src/host/main.c)
 std::string dataRoot() {
-    const char *xdg = std::getenv("XDG_DATA_HOME"), *home = std::getenv("HOME");
-    if (xdg && *xdg) return std::string(xdg) + "/joyride";
+    std::string xdg = env("XDG_DATA_HOME"), home = env("HOME");
+    if (!xdg.empty()) return xdg + "/joyride";
 #ifdef _WIN32
-    if (const char *local = std::getenv("LOCALAPPDATA"); local && *local) return std::string(local) + "/joyride";
+    if (std::string local = env("LOCALAPPDATA"); !local.empty()) return local + "/joyride";
 #endif
-    return std::string(home ? home : ".") + "/.local/share/joyride";
+    return (home.empty() ? std::string(".") : home) + "/.local/share/joyride";
 }
 
 // A file of one game folder in another's: a symbolic link; on Windows (where
@@ -129,6 +150,11 @@ static bool isGtaInstall(const fs::path &d) {
     return !d.empty() && !find(d, "WINO").empty() && !find(find(d, "WINO"), "Grand Theft Auto.exe").empty() &&
            !find(d, "GTADATA").empty();
 }
+// GTA2: its program, the two libraries it draws with (lifted with it), its data
+static bool isGta2Install(const fs::path &d) {
+    return !d.empty() && !find(d, "gta2.exe").empty() && !find(d, "d3ddll.dll").empty() &&
+           !find(d, "dmavideo.dll").empty() && !find(d, "data").empty();
+}
 
 // ---- SHA-1 (for the executable) ----------------------------------------------
 
@@ -174,7 +200,7 @@ struct Sha1 {
 }  // namespace
 
 std::string sha1File(const std::string &path) {
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(fs::path(path), std::ios::binary);
     if (!in) return "";
     Sha1 s;
     std::vector<char> b(1 << 20);
@@ -198,28 +224,40 @@ std::string playDir(const std::string &id) {
         return "";
     }
     if (id == "london1969" || id == "london1961") return isGtaInstall(d / "play") ? (d / "play").string() : "";
+    if (id == "gta2") {                                  // used where it is (Steam's, or another folder)
+        std::string loc = readFile(d / "location");
+        while (!loc.empty() && (loc.back() == '\n' || loc.back() == '\r')) loc.pop_back();
+        return !loc.empty() && isGta2Install(loc) ? loc : "";
+    }
     return "";
+}
+std::string gameExe(const std::string &id) {
+    std::string dir = playDir(id);
+    if (dir.empty()) return "";
+    if (id == "gta2") return find(dir, "gta2.exe").string();
+    return find(find(dir, "WINO"), "Grand Theft Auto.exe").string();
 }
 bool installed(const std::string &id) { return !playDir(id).empty(); }
 
-std::vector<std::string> steamGtaInstalls() {
+std::vector<std::string> steamGtaInstalls() { return steamInstalls("gta1"); }
+std::vector<std::string> steamInstalls(const std::string &id) {
     std::vector<std::string> roots, libs, out;
 #ifdef _WIN32
     // Steam's folder: the registry has it (HKCU\Software\Valve\Steam, SteamPath), else the usual one
-    char buf[1024];
+    wchar_t buf[1024];
     DWORD n = sizeof buf;
-    if (RegGetValueA(HKEY_CURRENT_USER, "Software\\Valve\\Steam", "SteamPath", RRF_RT_REG_SZ, nullptr, buf, &n) == ERROR_SUCCESS)
-        roots.push_back(buf);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath", RRF_RT_REG_SZ, nullptr, buf, &n) == ERROR_SUCCESS)
+        roots.push_back(utf8(buf));
     for (const char *pf : { "ProgramFiles(x86)", "ProgramFiles" })
-        if (const char *p = std::getenv(pf)) roots.push_back(std::string(p) + "/Steam");
+        if (std::string p = env(pf); !p.empty()) roots.push_back(p + "/Steam");
 #else
-    const char *home = std::getenv("HOME");
+    std::string home = env("HOME");
     for (const char *base : { "/.local/share/Steam", "/.steam/steam", "/.var/app/com.valvesoftware.Steam/.local/share/Steam" })
-        roots.push_back(std::string(home ? home : "") + base);
+        roots.push_back(home + base);
 #endif
     for (const std::string &root : roots) {
         libs.push_back(root);
-        std::ifstream vdf(root + "/steamapps/libraryfolders.vdf");
+        std::ifstream vdf{ fs::path(root + "/steamapps/libraryfolders.vdf") };
         std::string line;
         std::regex path(R"re("path"\s+"([^"]+)")re");
         std::smatch m;
@@ -231,9 +269,9 @@ std::vector<std::string> steamGtaInstalls() {
             }
     }
     for (auto &l : libs) {
-        fs::path p = fs::path(l) / "steamapps" / "common" / "Grand Theft Auto";
+        fs::path p = fs::path(l) / "steamapps" / "common" / (id == "gta2" ? "Grand Theft Auto 2" : "Grand Theft Auto");
         std::error_code ec;
-        if (!isGtaInstall(p)) continue;
+        if (id == "gta2" ? !isGta2Install(p) : !isGtaInstall(p)) continue;
         std::string c = fs::canonical(p, ec).string();
         if (!ec && std::find(out.begin(), out.end(), c) == out.end()) out.push_back(c);
     }
@@ -470,6 +508,22 @@ bool install(const std::string &id, const std::string &source, std::string &err,
         // London is built on GTA's files: again, for the install now used
         for (const char *l : { "london1969", "london1961" })
             if (fs::exists(fs::path(gameDir(l)) / "setup") && !assembleLondon(l, err, log)) return false;
+        return true;
+    }
+    if (id == "gta2") {                                  // an install folder: used where it is
+        if (!fs::is_directory(src) && lower(src.filename().string()) == "gta2.exe") src = src.parent_path();   // its program chosen
+        if (!fs::is_directory(src) || !isGta2Install(src)) {
+            err = source + " is not a GTA2 folder (gta2.exe, d3ddll.dll, dmavideo.dll and data/)";
+            return false;
+        }
+        fs::path d = gameDir("gta2");
+        std::error_code ec;
+        fs::create_directories(d, ec);
+        writeFile(d / "location", fs::absolute(src).string() + "\n");
+        log("Using the install at " + src.string());
+        std::string sum = sha1File(gameExe("gta2"));
+        if (sum != kGta2ExeSha1) log("Warning: gta2.exe is not the release joyride is made from (SHA-1 " + sum + ")");
+        progress(1);
         return true;
     }
     if (id == "london1969") return installLondon69(src, err, log, progress) && assembleLondon(id, err, log);

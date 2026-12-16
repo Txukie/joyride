@@ -4,6 +4,7 @@
 #include "../core/games.h"
 
 #include <QCoreApplication>
+#include <QDebug>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -117,6 +118,10 @@ QString Backend::python() const {
 // Windows the game's are beside it), the release's Python and compiler
 QProcessEnvironment Backend::toolEnv() const {
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    // Python's text in UTF-8, as the launcher reads it (runSteps), not the
+    // code page: on Windows printing a path beyond it (a Cyrillic user name
+    // under a Western one) stopped lift.py
+    env.insert("PYTHONUTF8", "1"), env.insert("PYTHONIOENCODING", "utf-8");
     if (runtimeDir().isEmpty()) return env;
 #ifndef _WIN32
     QString ld = env.value("LD_LIBRARY_PATH");
@@ -128,19 +133,52 @@ QProcessEnvironment Backend::toolEnv() const {
     return env;
 }
 
-QString Backend::joyrideBinary() const {
+// Each game its own program (the generated code differs): GTA's (London
+// too) build/joyride, GTA2's build/joyride-gta2 (link_game.py) or, built
+// with CMake outside a release, build-gta2/joyride
+static QString baseOf(const QString &id) { return id == "gta2" ? "gta2" : "gta1"; }
+QString Backend::joyrideBinary(const QString &base) const {
 #ifdef _WIN32
-    return sourceDir() + "/build/joyride.exe";
+    const QString ext = ".exe";
 #else
-    return sourceDir() + "/build/joyride";
+    const QString ext = "";
 #endif
+    if (base == "gta2") return sourceDir() + (runtimeDir().isEmpty() ? "/build-gta2/joyride" : "/build/joyride-gta2") + ext;
+    return sourceDir() + "/build/joyride" + ext;
 }
-bool Backend::joyrideReady() const { return QFileInfo(joyrideBinary()).isExecutable(); }
+// A release's game is made again when the release changes (its runtime is
+// new): the version it was made at, beside it
+QString Backend::sourceStamp() const {
+    if (bundledSource().isEmpty()) return QString();
+    QFile f(bundledSource() + "/.joyride-version");
+    return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()).trimmed() : QString();
+}
+QString Backend::stampPath(const QString &base) const { return sourceDir() + "/build/.made-" + base; }
+bool Backend::ready(const QString &id) const {
+    QString base = baseOf(id);
+    if (!QFileInfo(joyrideBinary(base)).isExecutable()) return false;
+    QString want = sourceStamp();
+    if (want.isEmpty()) return true;
+    QFile f(stampPath(base));
+    return f.open(QIODevice::ReadOnly) && QString::fromUtf8(f.readAll()).trimmed() == want;
+}
+bool Backend::joyrideReady() const {
+    bool any = false;
+    for (const char *b : { "gta1", "gta2" })
+        if (jl::installed(b)) {
+            any = true;
+            if (!ready(b)) return false;
+        }
+    return any;
+}
+bool Backend::canPrepare() const { return jl::installed("gta1") || jl::installed("gta2"); }
 QString Backend::cfgPath() const { return q(jl::dataRoot()) + "/joyride.cfg"; }
 
-QStringList Backend::steamInstalls() const {
+QStringList Backend::steamInstalls() const { return steamInstallsFor("gta1"); }
+QStringList Backend::steamInstallsFor(const QString &id) const {
     QStringList out;
-    for (auto &p : jl::steamGtaInstalls()) out << q(p);
+    if (id != "gta1" && id != "gta2") return out;
+    for (auto &p : jl::steamInstalls(s(id))) out << q(p);
     return out;
 }
 
@@ -152,6 +190,7 @@ QVariantList Backend::games() const {
         m["installed"] = jl::installed(g.id);
         m["playDir"] = q(jl::playDir(g.id));
         m["playable"] = g.playable;
+        m["ready"] = ready(q(g.id));
         m["needs"] = q(g.needs);
         const jl::GameInfo *n = g.needs.empty() ? nullptr : jl::game(g.needs);
         m["needsTitle"] = n ? q(n->title) : QString();
@@ -164,6 +203,7 @@ QVariantList Backend::games() const {
 // ---- tasks -------------------------------------------------------------------
 
 void Backend::begin(const QString &task) {
+    qInfo().noquote() << "==" << task;
     task_ = task, error_.clear(), progress_ = 0;
     log_.clear();
     emit logChanged();
@@ -179,13 +219,18 @@ void Backend::end(bool ok, const QString &message) {
     emit finished(ok, message);
 }
 void Backend::addLog(const QString &line) {
-    for (const QString &l : line.split('\n', Qt::SkipEmptyParts)) log_ << l;
+    for (const QString &l : line.split('\n', Qt::SkipEmptyParts)) log_ << l, qInfo().noquote() << l;   // and in launcher.log (main.cpp)
     while (log_.size() > 400) log_.removeFirst();
     emit logChanged();
 }
 void Backend::setProgress(double p) {
     progress_ = p;
     emit progressChanged();
+}
+// an error shown without a task's log: in launcher.log all the same
+void Backend::setError(const QString &message) {
+    error_ = message;
+    qWarning().noquote() << message;
 }
 void Backend::clearError() {
     error_.clear();
@@ -216,7 +261,7 @@ void Backend::runInstall(const QString &id, const QString &path) {
 void Backend::uninstall(const QString &id) {
     if (busy()) return;
     std::string err;
-    if (!jl::uninstall(s(id), err)) error_ = q(err);
+    if (!jl::uninstall(s(id), err)) setError(q(err));
     // what was built on it goes too
     for (auto &g : jl::games())
         if (g.needs == s(id)) jl::uninstall(g.id, err);
@@ -236,8 +281,11 @@ void Backend::cancel() {
 
 void Backend::prepare() {
     if (busy()) return;
-    QString src = sourceDir(), gta = q(jl::playDir("gta1"));
-    if (gta.isEmpty()) { error_ = "Install Grand Theft Auto first"; emit busyChanged(); return; }
+    QString src = sourceDir();
+    QStringList bases;                                   // the games to make: those installed
+    for (const char *b : { "gta1", "gta2" })
+        if (jl::installed(b)) bases << b;
+    if (bases.isEmpty()) { setError("Install Grand Theft Auto or GTA2 first"); emit busyChanged(); return; }
     bool app = !runtimeDir().isEmpty();         // a release: everything needed is in it
     if (!app) {
         // what the build needs on this computer (the libraries' development
@@ -246,8 +294,8 @@ void Backend::prepare() {
         for (const char *t : { "python3", "cmake", "ninja", "gcc", "pkg-config" })
             if (QStandardPaths::findExecutable(t).isEmpty()) missing << t;
         if (!missing.isEmpty()) {
-            error_ = "joyride is built on this computer, and it needs " + missing.join(", ") +
-                     ". Install them (and the development files of SDL3, SDL3_ttf, ffmpeg and Vulkan), then try again.";
+            setError("joyride is built on this computer, and it needs " + missing.join(", ") +
+                     ". Install them (and the development files of SDL3, SDL3_ttf, ffmpeg and Vulkan), then try again.");
             emit busyChanged();
             return;
         }
@@ -256,20 +304,29 @@ void Backend::prepare() {
     if (!syncSource()) { end(false, "cannot copy joyride's source to " + src); return; }
     if (!QFileInfo::exists(src + "/tools/lift.sh")) { end(false, "joyride's source folder was not found (set JOYRIDE_SOURCE_DIR)"); return; }
     steps_.clear();
-    if (app) {
-        // the game made from GTA's own executable, linked to the runtime the AppImage carries
-        steps_ << qMakePair(python(), QStringList{ "tools/lift.py", gta + "/WINO/Grand Theft Auto.exe", "--cc", compiler() });
-        steps_ << qMakePair(python(), QStringList{ "tools/link_game.py", runtimeDir() });
-    } else {
+    if (!app) {
         if (!QFileInfo::exists(src + "/external/pcrecomp/tools/__main__.py"))
             steps_ << qMakePair(QString("git"), QStringList{ "submodule", "update", "--init", "--recursive" });
         if (!QFileInfo::exists(src + "/.venv/bin/python"))
             steps_ << qMakePair(QString("python3"), QStringList{ "-m", "venv", ".venv" });
         steps_ << qMakePair(src + "/.venv/bin/pip", QStringList{ "install", "-q", "-r", "tools/requirements.txt" });   // new ones too
-        steps_ << qMakePair(python(), QStringList{ "tools/lift.py", gta + "/WINO/Grand Theft Auto.exe" });
-        if (!QFileInfo::exists(src + "/build/build.ninja"))
-            steps_ << qMakePair(QString("cmake"), QStringList{ "-S", ".", "-B", "build", "-G", "Ninja" });
-        steps_ << qMakePair(QString("cmake"), QStringList{ "--build", "build" });
+    }
+    made_ = bases;
+    for (const QString &b : bases) {
+        QString exe = q(jl::gameExe(s(b)));
+        if (app) {
+            // the game made from its own executable, linked to the runtime the release carries
+            steps_ << qMakePair(python(), QStringList{ "tools/lift.py", exe, "--cc", compiler() });
+            steps_ << qMakePair(python(), QStringList{ "tools/link_game.py", runtimeDir(), "--game", b });
+        } else {
+            QString dir = b == "gta2" ? "build-gta2" : "build";
+            steps_ << qMakePair(python(), QStringList{ "tools/lift.py", exe });
+            if (!QFileInfo::exists(src + "/" + dir + "/build.ninja"))
+                steps_ << qMakePair(QString("cmake"), b == "gta2"
+                    ? QStringList{ "-S", ".", "-B", dir, "-G", "Ninja", "-DJOYRIDE_GEN_DIR=" + src + "/gen/gta2/recomp" }
+                    : QStringList{ "-S", ".", "-B", dir, "-G", "Ninja" });
+            steps_ << qMakePair(QString("cmake"), QStringList{ "--build", dir });
+        }
     }
     // the pictures around the menus on wide screens, from each game's own
     steps_ << qMakePair(python(), QStringList{ "tools/backdrops.py", "--all", q(jl::dataRoot()) });
@@ -280,14 +337,23 @@ void Backend::prepare() {
 void Backend::runSteps() {
     static int total = 0;
     if (progress_ < 0.03) total = (int)steps_.size();
-    if (steps_.isEmpty()) { end(joyrideReady(), joyrideReady() ? "" : "the build gave no joyride"); return; }
+    if (steps_.isEmpty()) {
+        QString want = sourceStamp();                    // the version each was made at
+        for (const QString &b : made_) {
+            QFile f(stampPath(b));
+            if (!want.isEmpty() && f.open(QIODevice::WriteOnly | QIODevice::Truncate)) f.write(want.toUtf8() + "\n");
+        }
+        made_.clear();
+        end(joyrideReady(), joyrideReady() ? "" : "the build gave no joyride");
+        return;
+    }
     auto [prog, args] = steps_.takeFirst();
     addLog("$ " + QFileInfo(prog).fileName() + " " + args.join(' '));
     proc_ = new QProcess(this);
     proc_->setWorkingDirectory(sourceDir());
     proc_->setProcessEnvironment(toolEnv());
     proc_->setProcessChannelMode(QProcess::MergedChannels);
-    connect(proc_, &QProcess::readyRead, this, [this] { addLog(QString::fromLocal8Bit(proc_->readAll()).trimmed()); });
+    connect(proc_, &QProcess::readyRead, this, [this] { addLog(QString::fromUtf8(proc_->readAll()).trimmed()); });   // (toolEnv: Python's in UTF-8)
     connect(proc_, &QProcess::finished, this, [this](int code, QProcess::ExitStatus st) {
         proc_->deleteLater(), proc_ = nullptr;
         if (st != QProcess::NormalExit || code != 0) { steps_.clear(); end(false, "a step failed (see the log)"); return; }
@@ -306,15 +372,15 @@ void Backend::runSteps() {
 // ---- playing -------------------------------------------------------------------------
 
 void Backend::play(const QString &id) {
-    QString dir = q(jl::playDir(s(id)));
-    if (dir.isEmpty() || !joyrideReady()) return;
+    QString dir = q(jl::playDir(s(id))), bin = joyrideBinary(baseOf(id));
+    if (dir.isEmpty() || !ready(id)) return;
     if (!qEnvironmentVariableIsEmpty("JOYRIDE_LAUNCHER_SHOT")) {   // checking the interface: start nothing
         qInfo("[launcher] would play %s from %s", qPrintable(id), qPrintable(dir));
         return;
     }
     // this game's picture around the menus, made the first time (a few seconds)
     QString pic = q(jl::dataRoot()) + "/extracted/menu/" + id + ".png", py = python();
-    if (!QFileInfo::exists(pic) && QFileInfo::exists(py)) {
+    if (id != "gta2" && !QFileInfo::exists(pic) && QFileInfo::exists(py)) {   // (GTA2's menus fill the screen)
         QProcess mk;
         mk.setWorkingDirectory(sourceDir());
         mk.setProcessEnvironment(toolEnv());
@@ -322,7 +388,7 @@ void Backend::play(const QString &id) {
         if (!mk.waitForFinished(60000)) mk.kill();
     }
     QProcess p;                                          // its program, arguments and environment
-    p.setProgram(joyrideBinary());
+    p.setProgram(bin);
     p.setArguments({ dir });
     QProcessEnvironment env = toolEnv();                  // an AppImage's libraries too
     if (id != "gta1") env.insert("JOYRIDE_PROFILE", id);    // London's saves and maps apart from GTA's
@@ -338,7 +404,7 @@ void Backend::play(const QString &id) {
     });
     game->start();
     if (!game->waitForStarted(5000)) {
-        error_ = "cannot start " + joyrideBinary();
+        setError("cannot start " + bin);
         game->deleteLater();
         emit busyChanged();
         return;
@@ -409,7 +475,7 @@ void Backend::setSetting(const QString &key, const QString &value) {
     cfg[key] = value;
     QDir().mkpath(QFileInfo(cfgPath()).path());
     QFile f(cfgPath());
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate)) { error_ = "cannot write " + cfgPath(); emit busyChanged(); return; }
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate)) { setError("cannot write " + cfgPath()); emit busyChanged(); return; }
     QString out = "# joyride settings (the F1 overlay writes this)\n";
     for (const char *k : { "resolution", "filter", "scaling", "fullscreen", "smooth", "renderer", "controller", "hud", "driveby", "retry" })
         out += QString(k) + "=" + cfg[k] + "\n";
@@ -422,11 +488,13 @@ QStringList Backend::sourceFilters(const QString &id) const {
     if (id == "gta1") return { "*.exe", "*.EXE" };
     if (id == "london1969") return { "*.cue", "*.CUE", "*.iso", "*.ISO" };
     if (id == "london1961") return { "*.exe", "*.EXE" };
+    if (id == "gta2") return { "gta2.exe", "GTA2.EXE" };
     return {};
 }
 QString Backend::sourceHint(const QString &id) const {
     if (id == "gta1") return "GTAINSTALLER.exe (the 2002 Rockstar installer), or a folder holding WINO and GTADATA (Steam's, say): open the folder and choose “Use this folder”.";
     if (id == "london1969") return "Your London 1969 disc: a .cue (with its .bin beside it), an .iso, or the mounted disc's folder.";
     if (id == "london1961") return "GTAL1961.EXE, London 1961's installer.";
+    if (id == "gta2") return "The folder GTA2 is installed in (holding gta2.exe and data): open it and choose “Use this folder”.";
     return "";
 }
