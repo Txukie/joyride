@@ -333,6 +333,9 @@ static void blit(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *src, int sw, int sh,
  * up to this. With the game's limiter off (F8) it moves a step a frame, so
  * this is then its speed. The machine is given up while waiting so timer
  * callbacks run. */
+/* JOYRIDE_GTA2_PERF's parts (gta2_hooks.c): the frame hook (the game log,
+ * the map), the pacing wait, the wait for a swapchain picture */
+uint64_t joyride_perf_ns[4];
 static int display_hz(void) {
     if (!g_win) return 60;
     const SDL_DisplayMode *dm = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(g_win));
@@ -349,7 +352,7 @@ static int cap_fps(void) {
         g_fps_env = e != NULL;
         g_max_fps = e ? atoi(e) : display_hz();
     }
-    if (g_fps_env || joyride_smooth_running()) return g_max_fps;
+    if (g_fps_env || joyride_smooth_running() || (joyride_game == 2 && joyride_cfg.fps > 60)) return g_max_fps;   /* GTA2 at 120: the display's */
     return g_max_fps > 60 ? 60 : g_max_fps;
 }
 
@@ -402,9 +405,12 @@ static const uint32_t k_comp_fs[] =
 static const uint32_t k_map_fs[] =
 #include "map.frag.h"
 ;
+static const uint32_t k_ovl_fs[] =
+#include "overlay.frag.h"
+;
 #endif
 
-static SDL_GPUGraphicsPipeline *g_fpipe, *g_hwpipe, *g_comppipe, *g_mappipe;
+static SDL_GPUGraphicsPipeline *g_fpipe, *g_hwpipe, *g_comppipe, *g_mappipe, *g_ovlpipe;
 static SDL_GPUSampler *g_linear;
 static SDL_GPUSampler *g_near;
 static SDL_GPUTexture *g_gtex, *g_pages, *g_pals, *g_filt;
@@ -452,6 +458,10 @@ static int filter_init(void) {
                                    .num_samplers = 1, .num_uniform_buffers = 1 };
     SDL_GPUShader *hvs = SDL_CreateGPUShader(g_gpu, &hv), *hfs = SDL_CreateGPUShader(g_gpu, &hf), *cfs = SDL_CreateGPUShader(g_gpu, &cf);
     SDL_GPUShader *mfs = SDL_CreateGPUShader(g_gpu, &mf);
+    SDL_GPUShaderCreateInfo of = { .code_size = sizeof k_ovl_fs, .code = (const Uint8 *)k_ovl_fs, .entrypoint = "main",
+                                   .format = SDL_GPU_SHADERFORMAT_SPIRV, .stage = SDL_GPU_SHADERSTAGE_FRAGMENT,
+                                   .num_samplers = 1, .num_uniform_buffers = 1 };
+    SDL_GPUShader *ofs = SDL_CreateGPUShader(g_gpu, &of);
     if (hvs && hfs && cfs && vs) {
         SDL_GPUColorTargetDescription blend = {
             .format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM,
@@ -481,8 +491,25 @@ static int filter_init(void) {
             };
             g_mappipe = SDL_CreateGPUGraphicsPipeline(g_gpu, &pm);
         }
+        if (ofs) {                                       /* F1 over a GPU picture (GTA2's): premultiplied */
+            SDL_GPUColorTargetDescription pre = {
+                .format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM,
+                .blend_state = { .enable_blend = true,
+                                 .src_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE,
+                                 .dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+                                 .color_blend_op = SDL_GPU_BLENDOP_ADD,
+                                 .src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE,
+                                 .dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ZERO,
+                                 .alpha_blend_op = SDL_GPU_BLENDOP_ADD } };
+            SDL_GPUGraphicsPipelineCreateInfo po = {
+                .vertex_shader = vs, .fragment_shader = ofs, .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+                .target_info = { .color_target_descriptions = &pre, .num_color_targets = 1 },
+            };
+            g_ovlpipe = SDL_CreateGPUGraphicsPipeline(g_gpu, &po);
+        }
     }
     if (mfs) SDL_ReleaseGPUShader(g_gpu, mfs);
+    if (ofs) SDL_ReleaseGPUShader(g_gpu, ofs);
     if (vs) SDL_ReleaseGPUShader(g_gpu, vs);
     if (hvs) SDL_ReleaseGPUShader(g_gpu, hvs);
     if (hfs) SDL_ReleaseGPUShader(g_gpu, hfs);
@@ -688,6 +715,47 @@ static int hw_pass(SDL_GPUCommandBuffer *cmd, const joyride_quad *quads, int n, 
     SDL_EndGPURenderPass(rp);
     *ow = tw, *oh = th;
     return 1;
+}
+
+/* ---- joyride's settings over a GPU picture (GTA2's) ---------------------------
+ * The overlay is drawn onto a transparent layer at the game's size, sent up
+ * into the frame texture, and blended over a copy of the picture (a copy:
+ * the game may show the same frame again with the overlay closed). */
+static SDL_GPUTexture *g_ovl;
+static int g_ovw, g_ovh;
+static SDL_GPUTexture *overlay_pass(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *pic, int pw, int ph, int w, int h) {
+    if (!joyride_overlay_open() || !filter_init() || !g_ovlpipe) return pic;
+    uint32_t *map = SDL_MapGPUTransferBuffer(g_gpu, g_upload, true);
+    if (!map) return pic;
+    memset(map, 0, (size_t)w * (size_t)h * 4);
+    joyride_overlay_draw(map, w, h);
+    SDL_UnmapGPUTransferBuffer(g_gpu, g_upload);
+    if (!g_ovl || g_ovw != pw || g_ovh != ph) {
+        if (g_ovl) SDL_ReleaseGPUTexture(g_gpu, g_ovl);
+        g_ovl = make_tex(pw, ph, SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET);
+        g_ovw = pw, g_ovh = ph;
+    }
+    if (!g_ovl) return pic;
+    SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
+    SDL_GPUTextureTransferInfo src = { .transfer_buffer = g_upload, .pixels_per_row = (Uint32)w, .rows_per_layer = (Uint32)h };
+    SDL_GPUTextureRegion dst = { .texture = g_tex, .w = (Uint32)w, .h = (Uint32)h, .d = 1 };
+    SDL_UploadToGPUTexture(cp, &src, &dst, true);
+    SDL_EndGPUCopyPass(cp);
+    SDL_GPUBlitInfo bl = { .source = { .texture = pic, .w = (Uint32)pw, .h = (Uint32)ph },
+                           .destination = { .texture = g_ovl, .w = (Uint32)pw, .h = (Uint32)ph },
+                           .load_op = SDL_GPU_LOADOP_DONT_CARE, .filter = SDL_GPU_FILTER_NEAREST };
+    SDL_BlitGPUTexture(cmd, &bl);
+    SDL_GPUColorTargetInfo ct = { .texture = g_ovl, .load_op = SDL_GPU_LOADOP_LOAD, .store_op = SDL_GPU_STOREOP_STORE };
+    SDL_GPURenderPass *rp = SDL_BeginGPURenderPass(cmd, &ct, 1, NULL);
+    if (!rp) return pic;
+    float prm[4] = { (float)pw / (float)w, 0, 0, 0 };
+    SDL_BindGPUGraphicsPipeline(rp, g_ovlpipe);
+    SDL_GPUTextureSamplerBinding fb = { g_tex, g_near };
+    SDL_BindGPUFragmentSamplers(rp, 0, &fb, 1);
+    SDL_PushGPUFragmentUniformData(cmd, 0, prm, sizeof prm);
+    SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
+    SDL_EndGPURenderPass(rp);
+    return g_ovl;
 }
 
 /* ---- the city map (src/platform/map.c) ------------------------------------ */
@@ -1131,7 +1199,7 @@ static void present(int flip) {
     unsigned seq = 0;
     if (!hle_dd_frame(&px, &w, &h, &pitch, &bpp, &pal, &seq) &&
         !hle_gdi_window_frame(&px, &w, &h, &pitch, &bpp, &seq)) return;
-    if (bpp != 32) joyride_savegame_menus();             /* the game's menus (16 bits): a level starts afresh */
+    if (bpp != 32 && joyride_game == 1) joyride_savegame_menus();   /* the game's menus (16 bits): a level starts afresh */
     if (flip && joyride_smooth_skip()) {                 /* smooth.c draws this moment itself */
         if (joyride_hw_active() && bpp == 32) hw_scan(px, w, h, pitch, NULL);   /* what to clear next */
         return;
@@ -1150,11 +1218,22 @@ static void present(int flip) {
     g_force = 0;
     g_shown_seq = seq, g_last_present = now;
     g_src_w = w, g_src_h = h;
+    uint64_t pt0 = SDL_GetTicksNS();
     if (hle_screen_frame_hook) hle_screen_frame_hook(px, w, h, pitch, bpp);
+    uint64_t pt1 = SDL_GetTicksNS();
     if (flip) pace();
+    joyride_perf_ns[0] += pt1 - pt0, joyride_perf_ns[1] += SDL_GetTicksNS() - pt1;
     if (!g_gpu || !ensure_resources(w, h)) return;
     SDL_GPUCommandBuffer *cmd;
-    if (joyride_hw_active() && bpp == 32 && !joyride_overlay_open()) {
+    SDL_GPUTexture *d3dpic = NULL;                       /* GTA2: Direct3D's picture, drawn on the GPU (d3d_sdlgpu.c) */
+    int dpw = 0, dph = 0;
+    if (joyride_game == 2) {
+        if (!(cmd = SDL_AcquireGPUCommandBuffer(g_gpu))) return;
+        if (!(d3dpic = joyride_d3d_picture(cmd, &dpw, &dph))) SDL_SubmitGPUCommandBuffer(cmd);
+    }
+    if (d3dpic) {
+        /* the whole frame is on the GPU already */
+    } else if (joyride_hw_active() && bpp == 32 && !joyride_overlay_open()) {
         /* the hardware renderer: only the CPU's few pixels go up */
         if (!(cmd = SDL_AcquireGPUCommandBuffer(g_gpu))) return;
         if (!hw_upload(cmd, px, w, h, pitch)) { SDL_SubmitGPUCommandBuffer(cmd); return; }
@@ -1176,8 +1255,9 @@ static void present(int flip) {
         SDL_EndGPUCopyPass(cp);
     }
 
-    SDL_GPUTexture *pic = g_tex;                         /* what goes to the window */
-    int pw = w, ph = h;                                  /* its size */
+    SDL_GPUTexture *pic = d3dpic ? d3dpic : g_tex;       /* what goes to the window */
+    int pw = d3dpic ? dpw : w, ph = d3dpic ? dph : h;    /* its size */
+    if (d3dpic) pic = overlay_pass(cmd, pic, pw, ph, w, h);   /* F1 over it */
     if (bpp == 32) joyride_gbuf_size(pitch / 4, h);      /* texfilter.c and hwrender.c use this */
     const joyride_quad *quads;
     int nq = joyride_hw_quads(&quads);
@@ -1212,7 +1292,9 @@ static void present(int flip) {
         swap = virt, sw = (Uint32)vw, sh = (Uint32)vh;
     } else {
         hle_block_begin();                               /* a wait for the display: let timers run */
+        uint64_t at0 = SDL_GetTicksNS();
         int ok = SDL_WaitAndAcquireGPUSwapchainTexture(cmd, g_win, &swap, &sw, &sh);
+        joyride_perf_ns[2] += SDL_GetTicksNS() - at0;
         hle_block_end();
         if (!ok || !swap || !sw || !sh) { SDL_SubmitGPUCommandBuffer(cmd); return; }
     }
@@ -1287,6 +1369,28 @@ int joyride_screen_scaling(int set) {
     return g_mode;
 }
 const char *joyride_screen_scaling_name(int i) { return i >= 0 && i < MODE_COUNT ? k_modes[i] : NULL; }
+SDL_GPUDevice *joyride_screen_device(void) { return g_gpu; }
+void joyride_screen_pixels(int *w, int *h) {             /* the window's drawable size, 0 headless */
+    *w = *h = 0;
+    if (g_win) SDL_GetWindowSizeInPixels(g_win, w, h);
+}
+
+/* V-Sync on: mailbox where there is one (a new frame replaces a waiting
+ * one, no tearing and no stall on the display; pace() keeps the rate),
+ * else the display's own pace. Off: shown at once (it may tear), where
+ * the driver allows it. */
+static SDL_GPUPresentMode present_mode(int vsync) {
+    if (!vsync && SDL_WindowSupportsGPUPresentMode(g_gpu, g_win, SDL_GPU_PRESENTMODE_IMMEDIATE)) return SDL_GPU_PRESENTMODE_IMMEDIATE;
+    return SDL_WindowSupportsGPUPresentMode(g_gpu, g_win, SDL_GPU_PRESENTMODE_MAILBOX)
+         ? SDL_GPU_PRESENTMODE_MAILBOX : SDL_GPU_PRESENTMODE_VSYNC;
+}
+void joyride_screen_vsync(int on) {
+    if (!g_gpu || !g_win) return;
+    SDL_GPUPresentMode pm = present_mode(on);
+    SDL_SetGPUSwapchainParameters(g_gpu, g_win, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, pm);
+    fprintf(stderr, "[screen] %s present\n", pm == SDL_GPU_PRESENTMODE_MAILBOX ? "mailbox" : pm == SDL_GPU_PRESENTMODE_IMMEDIATE ? "immediate" : "vsync");
+}
+
 int joyride_screen_fullscreen(int set) {
     if (set >= 0 && set != g_fullscreen) set_fullscreen(set);
     return g_fullscreen;
@@ -1305,6 +1409,29 @@ static void key_event(SDL_Scancode sc, int down, int repeat, SDL_Keymod mod) {
             joyride_config_save();
             if (joyride_overlay_open()) joyride_screen_refresh();
         }
+        return;
+    }
+    if (joyride_game != 1) {                             /* GTA2: F1 is joyride's settings, M the map, + and - its zoom; the rest, the game's */
+        if (sc == SDL_SCANCODE_F1 && joyride_overlay_key((int)sc, down, repeat)) return;
+        if ((sc == SDL_SCANCODE_ESCAPE || sc == SDL_SCANCODE_F6 || sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) &&
+            joyride_quit_asking()) joyride_overlay_key((int)sc, down, repeat);   /* the answer to the game's question: the game's */
+        else if ((sc == SDL_SCANCODE_ESCAPE || sc == SDL_SCANCODE_F6) && joyride_gta2_in_play()) {   /* in play: the pause menu */
+            if (joyride_overlay_key((int)sc, down, repeat)) return;
+        }
+        if (sc == SDL_SCANCODE_M) {                      /* the city map (map.c) */
+            if (down && !repeat) joyride_map_toggle();
+            return;
+        }
+        if (sc == SDL_SCANCODE_F2 || sc == SDL_SCANCODE_F3) {   /* the radio: the previous, the next station (GTA2's F1) */
+            if (down && !repeat) joyride_gta2_radio(sc == SDL_SCANCODE_F3 ? +1 : -1);
+            return;
+        }
+        if (sc == SDL_SCANCODE_EQUALS || sc == SDL_SCANCODE_KP_PLUS || sc == SDL_SCANCODE_MINUS || sc == SDL_SCANCODE_KP_MINUS) {
+            if (down) joyride_camera_zoom(sc == SDL_SCANCODE_EQUALS || sc == SDL_SCANCODE_KP_PLUS ? +1 : -1);
+            return;
+        }
+        int vk = vk_of(sc);
+        if (vk) hle_input_key(down, (uint32_t)vk, scan_of(sc));
         return;
     }
     if (sc == SDL_SCANCODE_F1 || sc == SDL_SCANCODE_F6 || sc == SDL_SCANCODE_ESCAPE || joyride_overlay_open() ||
@@ -1374,7 +1501,7 @@ void hle_screen_pump(void) {
         default: break;
         }
     }
-    joyride_pad_poll();                                  /* the pad in menus, L3+R3 (pad.c) */
+    joyride_pad_poll();                                  /* the pad in menus, L3+R3; GTA2's in play (pad.c) */
     if (hle_screen_poll_hook) hle_screen_poll_hook();
     present(0);
 }
@@ -1438,15 +1565,12 @@ int hle_screen_open(const char *title, int fullscreen, int headless) {
         fprintf(stderr, "[screen] SDL_GPU: %s\n", SDL_GetError());
         return -1;
     }
-    /* Mailbox where there is one: a new frame replaces a waiting one, no
-     * tearing and no stall on the display; pace() keeps the rate. */
-    SDL_GPUPresentMode pm = SDL_WindowSupportsGPUPresentMode(g_gpu, g_win, SDL_GPU_PRESENTMODE_MAILBOX)
-                          ? SDL_GPU_PRESENTMODE_MAILBOX : SDL_GPU_PRESENTMODE_VSYNC;
+    SDL_GPUPresentMode pm = present_mode(joyride_cfg.vsync);
     SDL_SetGPUSwapchainParameters(g_gpu, g_win, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, pm);
     if (fullscreen) SDL_HideCursor();
     fprintf(stderr, "[screen] SDL %d.%d.%d, %s video, SDL_GPU on %s, %s present, F1 settings, F11 fullscreen\n",
             SDL_VERSIONNUM_MAJOR(SDL_GetVersion()), SDL_VERSIONNUM_MINOR(SDL_GetVersion()),
             SDL_VERSIONNUM_MICRO(SDL_GetVersion()), SDL_GetCurrentVideoDriver(), SDL_GetGPUDeviceDriver(g_gpu),
-            pm == SDL_GPU_PRESENTMODE_MAILBOX ? "mailbox" : "vsync");
+            pm == SDL_GPU_PRESENTMODE_MAILBOX ? "mailbox" : pm == SDL_GPU_PRESENTMODE_IMMEDIATE ? "immediate" : "vsync");
     return 0;
 }

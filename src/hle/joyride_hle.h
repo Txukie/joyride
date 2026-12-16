@@ -8,6 +8,44 @@ extern const win32hle_shim joyride_mss[];     /* mss32.dll (Miles) */
 extern const win32hle_shim joyride_smack[];   /* smackw32.dll (Smacker), by ordinal */
 extern const win32hle_shim joyride_ddraw[];   /* ddraw.dll exports win32hle lacks, Flip */
 extern const win32hle_shim joyride_dplay[];   /* dplayx.dll (DirectPlay) */
+extern const win32hle_shim joyride_modules[]; /* LoadLibraryA & co. for DLLs lifted with the game (modules.c) */
+void joyride_lifted_dll(const char *name);    /* one of them, by its file name (before boot) */
+void joyride_empty_dll(const char *name);     /* a DLL that only has to load (modules.c) */
+void joyride_gta2_init(void);                 /* GTA2's own answers (gta2.c), before boot */
+uint32_t joyride_gbh_export(const char *name, uint32_t lifted);   /* GTA2's renderer, function by function (gbh.c) */
+float joyride_gta2_zoom_t(uint32_t cam);       /* the zoom with the screen's shape, for a camera (gbh.c) */
+uint32_t joyride_gta2_zoom_height(uint32_t h, float t);   /* a camera height for it */
+float joyride_gta2_drawn_t(void);                    /* the frame being drawn: that, or 1 */
+void joyride_gta2_radio(int dir);                  /* the next (+1) or the previous (-1) station */
+void joyride_gta2_frame_start(void);
+/* GTA2's cheats: the game's own debug flags (bytes it reads from its
+ * registry's Debug key at start), set by joyride while on */
+int  joyride_gta2_cheat_count(void);
+const char *joyride_gta2_cheat_key(int i);         /* the settings file's name */
+const char *joyride_gta2_cheat_label(int i);       /* the overlay's */
+extern char joyride_gta2_languages[8];             /* the gxt files the install has (main.c) */                /* as a frame starts: the radio, the settings' hold */
+/* GTA2's frames between its steps (gta2_hooks.c): the frame being drawn,
+ * t of the way from the step before the last to the last (-1: as the game
+ * has it), the game's step it belongs to, and whether it is the game's own */
+extern float joyride_gta2_lerp_t;
+extern uint32_t joyride_gta2_lerp_step;
+extern int joyride_gta2_lerp_real;
+void joyride_gta2_cheats_apply(void);              /* each frame: the flags as set (gta2.c) */
+void joyride_overlay_hold_point(void);
+void joyride_gta2_arrows_set(uint32_t bits);
+uint32_t joyride_gta2_arrows_shown(void);           /* the arrows drawn last frame, a bit each (gta2.c) */
+/* Direct3D on the GPU (d3d_sdlgpu.c): GTA2's, at the screen's resolution */
+struct SDL_GPUDevice; struct SDL_GPUTexture; struct SDL_GPUCommandBuffer;
+int  joyride_d3d_gpu_enable(struct SDL_GPUDevice *dev);
+void joyride_d3d_output(int w, int h);            /* the size it draws to fit */
+struct SDL_GPUTexture *joyride_d3d_picture(struct SDL_GPUCommandBuffer *cmd, int *w, int *h);
+struct SDL_GPUDevice *joyride_screen_device(void);
+void joyride_screen_pixels(int *w, int *h);
+
+/* Which game this joyride carries: 1 GTA (and London), 2 GTA2. main.c sets
+ * it from the lifted code before anything else; what reads or writes GTA1's
+ * memory (the pad, saves, the map, the pause...) runs for 1 only. */
+extern int joyride_game;
 
 void joyride_dplay_shutdown(void);           /* close any network session (dplay.c) */
 
@@ -62,6 +100,12 @@ void joyride_game_hold(int on);                 /* the game's sound, timers and 
 
 /* the city map (src/platform/map.c) */
 void joyride_pad_poll(void);
+int  joyride_gta2_in_play(void);                /* GTA2 stepping lately (pad_gta2.c) */
+int  joyride_gta2_prompt(void);                 /* its quit prompt is up */
+uint32_t joyride_gta2_player(void);            /* the local player's object (pad_gta2.c), 0 if none */
+void joyride_gta2_pad(const float ax[6], uint32_t buttons, uint32_t pressed);
+void joyride_gta2_pad_release(void);
+void joyride_gta2_log_frame(void);              /* JOYRIDE_GTA2_LOG's records */
 void joyride_pad_state(float axes[6], uint32_t *buttons, float *share_f, float *share_b);
 /* debugging (src/platform/debug.c) */
 void joyride_debug_init(const char *data_dir);
@@ -97,6 +141,7 @@ int joyride_movie_playing(void);                /* the intro movie is on the scr
 void joyride_map_toggle(void);
 int  joyride_map_open(void);
 void joyride_camera_zoom(int dir);
+float joyride_zoom_level(void);                /* the zoom chosen: how much bigger the street, 1 as the game has it */
 uint32_t joyride_zoom_height(uint32_t z);
 void joyride_smooth_offset(float *x, float *y);
 int  joyride_smooth_frame_kind(void);     /* the camera's rounding (smooth.c) */
@@ -109,6 +154,7 @@ extern int joyride_smooth;
 void joyride_smooth_wait(void);
 int  joyride_smooth_skip(void);               /* the presenter: leave this flip out */
 int  joyride_smooth_running(void);            /* drawing between steps now */
+extern uint64_t joyride_perf_ns[4];             /* screen_sdl3.c: hook, pacing, swapchain wait (ns) */
 uint64_t joyride_smooth_target(uint64_t *deadline);   /* the presenter: this flip's slot, or 0 */
 
 /* the in-game settings overlay (src/platform/overlay.c) */
@@ -123,6 +169,10 @@ typedef struct {
     int hud;                /* HUD size with the GPU renderer: 0 auto, else that many times */
     int driveby;            /* drive-bys: 0 as the game (London 1961's missions), 1 always */
     int retry;              /* a failed mission is put back, to start again (savegame.c) */
+    int vsync;              /* the presenter waits for the display (no tearing) */
+    char language;          /* GTA2: its text, data/<letter>.gxt (e English, s Spanish, ...) */
+    uint32_t cheats;        /* GTA2: the game's debug flags joyride sets, a bit each (gta2.c) */
+    int fps;                /* GTA2: frames a second, 30 (the game's steps) or more between them */
 } joyride_settings;
 extern joyride_settings joyride_cfg;
 void joyride_config_load(const char *path);   /* then the JOYRIDE_* overrides */
@@ -136,6 +186,7 @@ void joyride_safe_point(void);                 /* each frame in play (0x47DC80) 
 int  joyride_screen_scaling(int set);          /* set < 0: just read */
 const char *joyride_screen_scaling_name(int i); /* NULL past the last */
 int  joyride_screen_fullscreen(int set);
+void joyride_screen_vsync(int on);             /* wait for the display, or not */
 void joyride_screen_refresh(void);             /* show the current frame again */
 uint64_t joyride_screen_frame_ns(void);        /* frame time at the cap, 0 = uncapped */
 int  joyride_screen_gpu_filter(void);          /* the presenter can filter on the GPU */

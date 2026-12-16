@@ -10,6 +10,12 @@
  * passes them back); the state lives host-side, found by handle.
  *
  * Registered before win32hle's own mss module, so these names win.
+ *
+ * GTA2 uses it too: its streams (the radio, GTAudio's WAVs, and the
+ * voices) are IMA ADPCM, decoded a block at a time as they play; and it
+ * asks for more (stream positions in ms, rates, a sample's loop block).
+ * Miles' 3D sound it finds no provider for (AIL_enumerate_3D_providers),
+ * and plays its sounds as plain samples.
  */
 #define _GNU_SOURCE
 #include <pthread.h>
@@ -45,6 +51,7 @@ typedef struct {
     uint32_t addr, len;         /* PCM in guest memory */
     int      format, flags;
     int      rate, volume, pan, loops;
+    uint32_t loop_start, loop_end;  /* AIL_set_sample_loop_block: bytes; end 0 = the end */
     uint64_t pos;               /* 32.32 fixed-point byte-frame position */
 } voice_t;
 
@@ -53,7 +60,9 @@ typedef struct {
     int      status;
     FILE    *f;
     uint32_t data_off, data_len;    /* bytes of PCM in the file */
-    int      channels, bits, rate;
+    int      channels, bits, rate;     /* bits: as decoded (ADPCM: 16) */
+    int      adpcm;                    /* IMA ADPCM (WAVE_FORMAT_IMA_ADPCM, 0x11) */
+    uint32_t block_align, spb;         /* ADPCM: bytes and frames per block */
     int      volume, loops;
     uint64_t pos;                   /* 32.32 fixed-point frames */
     uint8_t  buf[65536];            /* read cache */
@@ -115,12 +124,14 @@ static void mix_voice(voice_t *v, int32_t *out, int frames) {
     pan_gains(v->volume, v->pan, &gl, &gr);
     for (int i = 0; i < frames; i++) {
         uint32_t fi = (uint32_t)(v->pos >> 32);
-        if (fi >= nframes) {
+        uint32_t end = v->loop_end && v->loops != 1 && v->loop_end / frame_bytes < nframes ? v->loop_end / frame_bytes : nframes;
+        if (fi >= end) {
             if (v->loops == 1) { v->status = SMP_DONE; return; }
             if (v->loops > 1) v->loops--;
-            v->pos -= (uint64_t)nframes << 32;
+            uint32_t start = v->loop_start / frame_bytes < end ? v->loop_start / frame_bytes : 0;
+            v->pos -= (uint64_t)(end - start) << 32;
             fi = (uint32_t)(v->pos >> 32);
-            if (fi >= nframes) { v->pos = 0; fi = 0; }
+            if (fi >= end) { v->pos = (uint64_t)start << 32; fi = start; }
         }
         const uint8_t *p = pcm + fi * frame_bytes;
         int sl, sr;
@@ -139,7 +150,75 @@ static void mix_voice(voice_t *v, int32_t *out, int frames) {
 }
 
 /* Fill the stream's cache so that frame `fi` is in it; 0 at end of data. */
+/* IMA ADPCM, as Microsoft's WAV holds it: blocks of block_align bytes, each
+ * starting with a header per channel (the first sample, the step index),
+ * then 4-bit codes, a channel's eight at a time in four bytes, low nibble
+ * first. One block decoded into buf: spb frames of 16-bit PCM. */
+static const int16_t IMA_STEP[89] = {
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97,
+    107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+    876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871,
+    5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623,
+    27086, 29794, 32767 };
+static const int8_t IMA_INDEX[8] = { -1, -1, -1, -1, 2, 4, 6, 8 };
+
+static uint32_t adpcm_frames(const stream_t *s) {
+    uint32_t blocks = s->data_len / s->block_align, rest = s->data_len % s->block_align;
+    uint32_t f = blocks * s->spb;
+    uint32_t hdr = 4u * (uint32_t)s->channels;
+    if (rest > hdr) f += 1 + (rest - hdr) * 2 / (uint32_t)s->channels;     /* a short last block */
+    return f;
+}
+
+static int adpcm_block(stream_t *s, uint32_t block) {
+    uint8_t in[8192];
+    uint32_t n = s->block_align < sizeof in ? s->block_align : sizeof in;
+    fseek(s->f, (long)(s->data_off + block * s->block_align), SEEK_SET);
+    uint32_t got = (uint32_t)fread(in, 1, n, s->f);
+    int ch = s->channels;
+    if (got < 4u * (uint32_t)ch) return 0;
+    int16_t *out = (int16_t *)s->buf;
+    uint32_t max = sizeof s->buf / (2u * (uint32_t)ch);
+    int pred[2], idx[2];
+    for (int c = 0; c < ch; c++) {
+        pred[c] = (int16_t)(in[4 * c] | in[4 * c + 1] << 8);
+        idx[c] = in[4 * c + 2] > 88 ? 88 : in[4 * c + 2];
+        out[c] = (int16_t)pred[c];
+    }
+    uint32_t frames = 1;
+    const uint8_t *p = in + 4 * ch, *end = in + got;
+    while (p + 4 * ch <= end && frames + 8 <= max) {
+        for (int c = 0; c < ch; c++, p += 4)
+            for (int k = 0; k < 8; k++) {
+                int code = p[k >> 1] >> ((k & 1) * 4) & 15;
+                int step = IMA_STEP[idx[c]];
+                int diff = step >> 3;
+                if (code & 4) diff += step;
+                if (code & 2) diff += step >> 1;
+                if (code & 1) diff += step >> 2;
+                pred[c] += code & 8 ? -diff : diff;
+                pred[c] = pred[c] < -32768 ? -32768 : pred[c] > 32767 ? 32767 : pred[c];
+                idx[c] += IMA_INDEX[code & 7];
+                idx[c] = idx[c] < 0 ? 0 : idx[c] > 88 ? 88 : idx[c];
+                out[(frames + (uint32_t)k) * (uint32_t)ch + (uint32_t)c] = (int16_t)pred[c];
+            }
+        frames += 8;
+    }
+    s->buf_frame = block * s->spb;
+    s->buf_frames = frames < s->spb ? frames : s->spb;
+    return 1;
+}
+
+static uint32_t stream_frames(const stream_t *s) {
+    return s->adpcm ? adpcm_frames(s) : s->data_len / (uint32_t)(s->channels * s->bits / 8);
+}
+
 static int stream_fetch(stream_t *s, uint32_t fi) {
+    if (s->adpcm) {
+        if (fi >= adpcm_frames(s)) return 0;
+        if (fi >= s->buf_frame && fi < s->buf_frame + s->buf_frames) return 1;
+        return adpcm_block(s, fi / s->spb) && fi < s->buf_frame + s->buf_frames;
+    }
     uint32_t fb = (uint32_t)(s->channels * s->bits / 8);
     uint32_t total = s->data_len / fb;
     if (fi >= total) return 0;
@@ -345,6 +424,21 @@ VOICE_SET(a_set_sample_pan,           2, v->pan = (int)A32(1) & 127)
 VOICE_SET(a_set_sample_loop_count,    2, v->loops = (int)A32(1))
 VOICE_SET(a_start_sample,             1, v->pos = 0; v->status = SMP_PLAYING)
 VOICE_SET(a_end_sample,               1, v->status = SMP_DONE)
+VOICE_SET(a_set_sample_loop_block,    3, v->loop_start = A32(1); v->loop_end = (int32_t)A32(2) < 0 ? 0 : A32(2))
+
+/* ---- Miles' 3D sound: no provider. GTA2 asks for one (enumerate), finds
+ * none, and plays its sounds as plain samples; the rest is answered as a
+ * Miles with no 3D would, should anything call it. */
+static void a_enumerate_3D_providers(void) { RET(0, 3); }       /* (&next, &dest, &name): none */
+static void a_open_3D_provider(void) { if (A32(0)) MEM32(A32(0)) = 0; RET(1, 1); }   /* M3D_NOTINIT */
+static void a_none1(void) { RET(0, 1); }
+static void a_none2(void) { RET(0, 2); }
+static void a_none3(void) { RET(0, 3); }
+static void a_none4(void) { RET(0, 4); }
+static void a_none5(void) { RET(0, 5); }
+static void a_sample3d_status(void) { RET(SMP_DONE, 1); }
+static void a_delay(void) { SDL_Delay(A32(0) * 1000u / 60u); RET(0, 1); }          /* in 60ths of a second */
+static void a_one1(void) { RET(1, 1); }
 
 static void a_sample_status(void) {
     pthread_mutex_lock(&g_mix);
@@ -363,13 +457,22 @@ static int wav_parse(stream_t *s) {
         if (fread(c, 1, 8, s->f) != 8) return 0;
         uint32_t n = (uint32_t)(c[4] | c[5] << 8 | c[6] << 16 | (uint32_t)c[7] << 24);
         if (!memcmp(c, "fmt ", 4)) {
-            uint8_t f[16];
-            if (n < 16 || fread(f, 1, 16, s->f) != 16) return 0;
-            if ((f[0] | f[1] << 8) != 1) return 0;            /* PCM only */
+            uint8_t f[20];
+            uint32_t want = n >= 20 ? 20 : 16;
+            if (n < 16 || fread(f, 1, want, s->f) != want) return 0;
+            int tag = f[0] | f[1] << 8;
+            if (tag != 1 && tag != 0x11) return 0;           /* PCM, or IMA ADPCM */
             s->channels = f[2] | f[3] << 8;
             s->rate = (int)(f[4] | f[5] << 8 | f[6] << 16 | (uint32_t)f[7] << 24);
             s->bits = f[14] | f[15] << 8;
-            fseek(s->f, (long)(n - 16 + (n & 1)), SEEK_CUR);
+            if (tag == 0x11) {
+                s->block_align = (uint32_t)(f[12] | f[13] << 8);
+                s->spb = want == 20 ? (uint32_t)(f[18] | f[19] << 8) : 0;
+                if (!s->spb && s->channels) s->spb = (s->block_align - 4u * (uint32_t)s->channels) * 2 / (uint32_t)s->channels + 1;
+                if (s->bits != 4 || s->channels < 1 || s->channels > 2 || !s->block_align || !s->spb) return 0;
+                s->adpcm = 1, s->bits = 16;                  /* what it decodes to */
+            }
+            fseek(s->f, (long)(n - want + (n & 1)), SEEK_CUR);
         } else if (!memcmp(c, "data", 4)) {
             s->data_off = (uint32_t)ftell(s->f);
             s->data_len = n;
@@ -446,6 +549,7 @@ static void a_open_stream(void) {
         }
         s->handle = new_handle(64);
         s->status = SMP_STOPPED; s->volume = 127; s->loops = 1;
+        if (getenv("JOYRIDE_GTA2_LOG")) fprintf(stderr, "[mss] t=%u stream %s (from 0x%08X)\n", (unsigned)SDL_GetTicks(), name, g_cur_func);
         if ((s->track = s->base_track = track_of(name))) g_radio_offset = 0;   /* a new car's own station */
         uint32_t h = s->handle;
         pthread_mutex_unlock(&g_mix);
@@ -473,6 +577,31 @@ STREAM_SET(a_set_stream_volume,      2, s->volume = (int)A32(1) & 127)
 STREAM_SET(a_set_stream_loop_count,  2, s->loops = (int)A32(1))
 STREAM_SET(a_set_stream_position,    2, uint32_t fb = (uint32_t)(s->channels * s->bits / 8);
                                         s->pos = (uint64_t)(A32(1) / fb) << 32)
+STREAM_SET(a_set_stream_ms_position, 2, s->pos = (uint64_t)((uint64_t)A32(1) * (uint32_t)s->rate / 1000u) << 32)
+STREAM_SET(a_set_stream_playback_rate, 2, if ((int)A32(1) > 0) s->rate = (int)A32(1))
+
+/* (stream, s32 *total_ms, s32 *current_ms) */
+static void a_stream_ms_position(void) {
+    pthread_mutex_lock(&g_mix);
+    stream_t *s = stream_of(A32(0));
+    uint32_t total = 0, cur = 0;
+    if (s && s->rate > 0) {
+        total = (uint32_t)((uint64_t)stream_frames(s) * 1000u / (uint32_t)s->rate);
+        cur = (uint32_t)((s->pos >> 32) * 1000u / (uint32_t)s->rate);
+    }
+    pthread_mutex_unlock(&g_mix);
+    if (A32(1)) MEM32(A32(1)) = total;
+    if (A32(2)) MEM32(A32(2)) = cur;
+    RET(0, 3);
+}
+static void a_stream_playback_rate(void) {
+    pthread_mutex_lock(&g_mix); stream_t *s = stream_of(A32(0)); int v = s ? s->rate : 0; pthread_mutex_unlock(&g_mix);
+    RET(v, 1);
+}
+static void a_stream_volume(void) {
+    pthread_mutex_lock(&g_mix); stream_t *s = stream_of(A32(0)); int v = s ? s->volume : 0; pthread_mutex_unlock(&g_mix);
+    RET(v, 1);
+}
 static void a_service_stream(void) { RET(0, 2); }          /* we stream from the mixer */
 
 static void a_stream_status(void) {
@@ -496,7 +625,7 @@ static void a_stream_info(void) {
     if (s) {
         if (A32(1)) MEM32(A32(1)) = (uint32_t)s->rate;
         if (A32(2)) MEM32(A32(2)) = (s->bits == 16 ? DIG_F_16BITS_MASK : 0) | (s->channels == 2 ? DIG_F_STEREO_MASK : 0);
-        if (A32(3)) MEM32(A32(3)) = s->data_len;
+        if (A32(3)) MEM32(A32(3)) = stream_frames(s) * (uint32_t)(s->channels * s->bits / 8);
         if (A32(4)) MEM32(A32(4)) = sizeof s->buf;
     }
     pthread_mutex_unlock(&g_mix);
@@ -552,6 +681,25 @@ const win32hle_shim joyride_mss[] = {
     { "_AIL_set_stream_position@8", a_set_stream_position },
     { "_AIL_stream_position@4", a_stream_position }, { "_AIL_stream_status@4", a_stream_status },
     { "_AIL_stream_info@20", a_stream_info },
+    { "_AIL_stream_ms_position@12", a_stream_ms_position },
+    { "_AIL_set_stream_ms_position@8", a_set_stream_ms_position },
+    { "_AIL_stream_playback_rate@4", a_stream_playback_rate },
+    { "_AIL_set_stream_playback_rate@8", a_set_stream_playback_rate },
+    { "_AIL_stream_volume@4", a_stream_volume },
+    { "_AIL_set_sample_loop_block@12", a_set_sample_loop_block },
+    { "_AIL_delay@4", a_delay },
+    { "_AIL_digital_handle_release@4", a_one1 },     { "_AIL_digital_handle_reacquire@4", a_one1 },
+    { "_AIL_enumerate_3D_providers@12", a_enumerate_3D_providers },
+    { "_AIL_open_3D_provider@4", a_open_3D_provider }, { "_AIL_close_3D_provider@4", a_none1 },
+    { "_AIL_3D_provider_attribute@12", a_none3 },    { "_AIL_set_3D_provider_preference@12", a_none3 },
+    { "_AIL_allocate_3D_sample_handle@4", a_none1 }, { "_AIL_release_3D_sample_handle@4", a_none1 },
+    { "_AIL_start_3D_sample@4", a_none1 },           { "_AIL_end_3D_sample@4", a_none1 },
+    { "_AIL_3D_sample_status@4", a_sample3d_status },
+    { "_AIL_set_3D_sample_loop_count@8", a_none2 },  { "_AIL_set_3D_sample_loop_block@12", a_none3 },
+    { "_AIL_set_3D_sample_playback_rate@8", a_none2 },
+    { "_AIL_set_3D_sample_float_distances@20", a_none5 },
+    { "_AIL_set_3D_position@16", a_none4 },          { "_AIL_set_3D_sample_volume@8", a_none2 },
+    { "_AIL_set_3D_sample_info@8", a_none2 },
     { "_AIL_register_timer@4", a_register_timer },
     { "_AIL_set_timer_frequency@8", a_set_timer_frequency },
     { "_AIL_start_timer@4", a_start_timer },         { "_AIL_stop_timer@4", a_stop_timer },

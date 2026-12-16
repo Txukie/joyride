@@ -1,0 +1,4 @@
+// joyride.exe's manifest (joyride.manifest), compiled to a default-manifest.o
+// that gcc links in place of its own (-B: CMakeLists.txt, the bundle's
+// link.json); a second manifest beside MinGW's would clash
+1 24 "joyride.manifest"

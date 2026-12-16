@@ -52,6 +52,12 @@ endif()
 
 # Guest memory: one 4 GB block at this host address; ADDR(va) adds it as a constant.
 set(JOYRIDE_DEFS RECOMP_MEM_BASE=0x100000000000ull)
+# The x87 stack as a pointer into a buffer (pcrecomp's RECOMP_X87_RING), not
+# eight values moved along at each push and pop: those were most of GTA2's
+# frame with the camera high (driving fast), down to 30 a second. Both games:
+# a release's one prebuilt runtime and the game linked to it must agree
+# (tools/link_game.py has it too).
+list(APPEND JOYRIDE_DEFS RECOMP_X87_RING)
 if(WIN32)
     # recomp_types.h defines its shared globals in every file, weakly, for the
     # linker to keep one: ELF does, PE/COFF keeps every file's own (50 copies:
@@ -86,6 +92,16 @@ if(WIN32)
     add_library(joyride_compat STATIC src/compat/win/compat_win.c)
     enable_language(RC)
     add_library(joyride_icon OBJECT src/compat/win/joyride.rc)            # joyride.exe's icon
+    # its manifest (src/compat/win/joyride.manifest: UTF-8 as its code page),
+    # as the default-manifest.o gcc links where it finds one: this one first
+    # (-B), never two (MinGW's own clashes with a second)
+    set(JOYRIDE_MANIFEST_DIR ${CMAKE_BINARY_DIR}/manifest)
+    add_custom_command(OUTPUT ${JOYRIDE_MANIFEST_DIR}/default-manifest.o
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${JOYRIDE_MANIFEST_DIR}
+        COMMAND ${CMAKE_RC_COMPILER} -O coff -i manifest.rc -o ${JOYRIDE_MANIFEST_DIR}/default-manifest.o
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}/src/compat/win
+        DEPENDS src/compat/win/manifest.rc src/compat/win/joyride.manifest)
+    add_custom_target(joyride_manifest DEPENDS ${JOYRIDE_MANIFEST_DIR}/default-manifest.o)
     target_include_directories(joyride_compat PRIVATE src/compat/win)
     set(JOYRIDE_COMPAT_FLAGS "SHELL:-include ${CMAKE_SOURCE_DIR}/src/compat/win/posix_win.h")
 endif()
@@ -110,6 +126,17 @@ target_include_directories(win32hle PUBLIC "${PCRECOMP}/runtime/win32hle" "${PCR
 target_compile_definitions(win32hle PUBLIC ${JOYRIDE_DEFS})
 target_compile_options(win32hle PRIVATE -w)
 target_link_libraries(win32hle PUBLIC SDL3::SDL3 SDL3_ttf::SDL3_ttf Threads::Threads m)
+# GTA2's intro is a Bink movie: win32hle's bink.c plays it on ffmpeg (with
+# libswresample for its sound). GTA1's Smacker is joyride's own (smack.c).
+if(JOYRIDE_WITH_FFMPEG)
+    pkg_check_modules(SWRESAMPLE IMPORTED_TARGET libswresample)
+    if(SWRESAMPLE_FOUND)
+        target_compile_definitions(win32hle PRIVATE HLE_WITH_FFMPEG)
+        target_link_libraries(win32hle PUBLIC PkgConfig::FFMPEG PkgConfig::SWRESAMPLE)
+    else()
+        message(WARNING "libswresample not found: GTA2's Bink movies will be skipped")
+    endif()
+endif()
 
 # --- shaders: GLSL -> SPIR-V at build time (glslc, from shaderc), embedded
 # as C arrays. Without glslc the texture filter runs on the CPU only.
@@ -118,7 +145,7 @@ set(JOYRIDE_PREBUILT_SHADERS "" CACHE PATH "The shaders as C headers, compiled e
 if(GLSLC)
     set(JOYRIDE_SHADER_DIR "${CMAKE_BINARY_DIR}/shaders")
     set(JOYRIDE_SHADER_HEADERS)
-    foreach(shader fullscreen.vert texfilter.frag hwquad.vert hwquad.frag composite.frag map.frag)
+    foreach(shader fullscreen.vert texfilter.frag hwquad.vert hwquad.frag composite.frag map.frag d3d.vert d3d.frag overlay.frag)
         set(out "${JOYRIDE_SHADER_DIR}/${shader}.h")
         add_custom_command(OUTPUT "${out}"
             COMMAND ${CMAKE_COMMAND} -E make_directory "${JOYRIDE_SHADER_DIR}"
@@ -152,14 +179,27 @@ add_library(joyride_runtime STATIC
     src/hle/display.c
     src/hle/smooth.c
     src/hle/hwrender.c
+    src/hle/modules.c
+    src/hle/gta2.c
+    src/hle/gbh.c
+    src/hle/gta2_hooks.c
+    src/hle/d3d_sdlgpu.c
     src/platform/overlay.c
     src/platform/pad.c
+    src/platform/pad_gta2.c
     src/platform/map.c
     src/platform/debug.c
     src/platform/backdrop.c
     src/platform/driveby.c
     src/platform/savegame.c)
 target_include_directories(joyride_runtime PRIVATE src/hle)
+if(JOYRIDE_SHADER_DIR)                                   # d3d_sdlgpu.c's shaders
+    target_include_directories(joyride_runtime PRIVATE "${JOYRIDE_SHADER_DIR}")
+    target_compile_definitions(joyride_runtime PRIVATE JOYRIDE_GPU_FILTER)
+    if(TARGET joyride_shaders)
+        add_dependencies(joyride_runtime joyride_shaders)
+    endif()
+endif()
 if(JOYRIDE_RELEASE)
     target_compile_definitions(joyride_runtime PRIVATE JOYRIDE_RELEASE)
 endif()
@@ -173,4 +213,8 @@ if(NOT JOYRIDE_RUNTIME_ONLY)
     add_executable(joyride $<TARGET_OBJECTS:joyride_gen> $<$<BOOL:${WIN32}>:$<TARGET_OBJECTS:joyride_icon>>)
     set_target_properties(joyride PROPERTIES LINKER_LANGUAGE C)
     target_link_libraries(joyride PRIVATE joyride_runtime)
+    if(WIN32)
+        add_dependencies(joyride joyride_manifest)
+        target_link_options(joyride PRIVATE -B${JOYRIDE_MANIFEST_DIR}/)
+    endif()
 endif()

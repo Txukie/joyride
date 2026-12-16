@@ -117,6 +117,8 @@ static const float k_zoom[] = { 0.5f, 0.625f, 0.75f, 0.875f, 1.0f, 1.25f, 1.5f, 
 static int g_zoom_i = ZOOM_DEFAULT;
 static float g_zoom = 1.0f;
 
+float joyride_zoom_level(void) { return k_zoom[g_zoom_i]; }   /* GTA2's zoom reads it (gbh.c) */
+
 void joyride_camera_zoom(int dir) {
     int n = (int)(sizeof k_zoom / sizeof *k_zoom);
     g_zoom_i += dir > 0 ? 1 : -1;

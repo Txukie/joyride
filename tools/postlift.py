@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Post-pass over pcrecomp's generated C (tools/lift.sh runs it).
 
-    python3 tools/postlift.py gen/wino/recomp
+    python3 tools/postlift.py gen/wino/recomp [--game gta1|gta2]
+
+The back-edges are for any game; the splices (the texture filter, the row
+table) are at GTA1's addresses, GTA1's only (--game, gta1 by default).
 
 Adds RECOMP_BACKEDGE() before every branch back to an earlier instruction,
 i.e. every loop. pcrecomp's generate.py does this; the default translator
@@ -175,15 +178,52 @@ GOTO = re.compile(r"goto L_([0-9A-F]{8});.*/\* 0x([0-9A-F]{8}): (j\w*|loop\w*) "
 
 SPLICE = re.compile(r"^\s*\{ extern .*joyride_")
 
+# Instructions pcrecomp leaves out ("UNIMPLEMENTED", a no-op), done here, for
+# any game. pushaw/popaw, the 16-bit pusha/popa: GTA2's CPU-speed check
+# (0x004C3856) brackets rdtsc with them and stores the count in the words
+# pushaw made room for; as no-ops the stores landed on the caller's saved
+# esi, and a static constructor (0x00560C80) read through garbage.
+LO16 = "{r} = ({r} & 0xFFFF0000u) | MEM16(esp + {o}u);"
+UNIMPL = {
+    "pushaw": "{ uint32_t _sp = esp; esp -= 16u; MEM16(esp + 14u) = (uint16_t)eax; MEM16(esp + 12u) = (uint16_t)ecx; "
+              "MEM16(esp + 10u) = (uint16_t)edx; MEM16(esp + 8u) = (uint16_t)ebx; MEM16(esp + 6u) = (uint16_t)_sp; "
+              "MEM16(esp + 4u) = (uint16_t)ebp; MEM16(esp + 2u) = (uint16_t)esi; MEM16(esp) = (uint16_t)edi; }",
+    "popaw": "{ " + " ".join(LO16.format(r=r, o=o) for r, o in (("edi", 0), ("esi", 2), ("ebp", 4), ("ebx", 8),
+                                                              ("edx", 10), ("ecx", 12), ("eax", 14)))
+             + " esp += 16u; }",
+}
+# Lifted functions joyride wraps: renamed sub_X_lifted, and joyride's own
+# sub_X (src/hle/gta2_hooks.c) runs around it. The game's code calls
+# sub_X as before, so the wrapper sees every call.
+WRAPS = {
+    "gta2": [0x0041E7A0,       # the camera's view: its rectangle, at the zoom's height (gta2_hooks.c)
+             0x004BE060,       # a sprite and its shadow: the shadow's offset, at the drawn size
+             0x004C82C0,       # an arrow round the player: where it is, at the drawn size
+             0x004CBA50,       # a HUD picture drawn: counted, for the arrows the map shows (map.c)
+             0x00462A30,       # the step, the frame, the controls, as due: frames between steps
+             0x00461960,       # the frame drawn and shown: the game's own, a step back
+             0x004C9430,       # the briefs drawn: at the screen's foot, on a wide one too
+             0x0046BB90],      # a corner to the frame's list: looked up by a hash
+}
+UNIMPL_LINE = re.compile(r"^(\s*); /\* UNIMPLEMENTED: (\w+)  \*/ (/\* 0x[0-9A-F]{8}: .*)$")
 
-def process(path: str) -> int:
+
+def process(path: str, gta1: bool = True, wraps=()) -> int:
     with open(path) as f:
         original = f.readlines()
+    as_read = list(original)
+    for va in wraps:                                                # renamed; joyride's sub_X wraps it
+        head = f"void sub_{va:08X}(void) {{\n"
+        original = [f"void sub_{va:08X}_lifted(void) {{\n" if l == head else l for l in original]
     lines = [l for l in original if not SPLICE.match(l)]            # joyride's splices are redone
     out, added = [], 0
     hooked = 0
     for i, line in enumerate(lines):
-        for pat, rep in (ROWS, ROWS_M1):
+        u = UNIMPL_LINE.match(line)
+        if u and u.group(2) in UNIMPL:
+            line = f"{u.group(1)}{UNIMPL[u.group(2)]} {u.group(3)}\n"
+            added += 1
+        for pat, rep in ((ROWS, ROWS_M1) if gta1 else ()):
             line = pat.sub(rep, line)
         m = GOTO.search(line)
         if m and int(m.group(1), 16) <= int(m.group(2), 16):
@@ -194,7 +234,7 @@ def process(path: str) -> int:
                 added += 1
         out.append(line)
         a = ADDR.search(line)
-        if a and int(a.group(1), 16) in TEXAFTER and line.lstrip().startswith(("SET_HI8", "SET_LO8(eax, MEM8(0x503224))", "SET_LO8(eax, MEM8(0x502F34))", "RECOMP_CALL(sub_00430B20)", "RECOMP_CALL(sub_004749C0)", "RECOMP_CALL(sub_0047BC00)", "PUSH32(esp, 0x00784770u)", "PUSH32(esp, 0x00784658u)", "RECOMP_CALL(sub_004067C0)", "ebp = MEM32(ecx);", "RECOMP_CALL(sub_00430D40)",
+        if gta1 and a and int(a.group(1), 16) in TEXAFTER and line.lstrip().startswith(("SET_HI8", "SET_LO8(eax, MEM8(0x503224))", "SET_LO8(eax, MEM8(0x502F34))", "RECOMP_CALL(sub_00430B20)", "RECOMP_CALL(sub_004749C0)", "RECOMP_CALL(sub_0047BC00)", "PUSH32(esp, 0x00784770u)", "PUSH32(esp, 0x00784658u)", "RECOMP_CALL(sub_004067C0)", "ebp = MEM32(ecx);", "RECOMP_CALL(sub_00430D40)",
         "esp = esp - 0x10u", "esp = esp + 0x10u", "PUSH32(esp, esi)", "eax = MEM32(0x775580)", "edi = MEM32(0x4B8C58)", "eax = MEM32(esp + 0xC)", "esp = esp + 0x10u", "MEM32(ecx) = ebx", "MEM32(ecx + 0x24) = edx", "MEM8(ecx + 0x74F18C)", "edx =", "esi =", "PUSH32(esp, ebp)", "/* cmp MEM16(esi + 0x22), 0x25u */", "ecx = MEM32(eax + 0x18)", "edi = MEM32(ecx + 0x18)")):
             if True:
                 indent = line[:len(line) - len(line.lstrip())]
@@ -202,7 +242,7 @@ def process(path: str) -> int:
                 hooked += 1
     process.hooked = getattr(process, "hooked", 0) + hooked
     added += hooked
-    if out != original:
+    if out != as_read:
         tmp = path + ".tmp"
         with open(tmp, "w") as f:
             f.writelines(out)
@@ -211,11 +251,17 @@ def process(path: str) -> int:
 
 
 def main() -> int:
-    d = sys.argv[1] if len(sys.argv) > 1 else "gen/wino/recomp"
+    args = sys.argv[1:]
+    game = "gta1"
+    if "--game" in args:
+        i = args.index("--game")
+        game = args[i + 1]
+        del args[i:i + 2]
+    d = args[0] if args else "gen/wino/recomp"
     total = 0
     for name in sorted(os.listdir(d)):
         if name.startswith("recomp_0") and name.endswith(".c"):
-            total += process(os.path.join(d, name))
+            total += process(os.path.join(d, name), game == "gta1", WRAPS.get(game, ()))
     hooked = getattr(process, "hooked", 0)
     print(f"postlift: {total - hooked} loop back-edges given a RECOMP_BACKEDGE(), {hooked} joyride splices")
     return 0

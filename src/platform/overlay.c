@@ -12,7 +12,9 @@
  * joyride's DirectDraw offers, widescreen included; src/hle/display.c),
  * texture filtering (src/hle/texfilter.c), smooth motion (frames between
  * the game's steps, src/hle/smooth.c), the presenter's scaling and
- * fullscreen. They are kept in joyride.cfg next to the overlay directory,
+ * fullscreen, V-Sync; for GTA2 its frame rate (frames between its steps,
+ * gta2_hooks.c), language and the cheats it has as debug flags (gta2.c).
+ * They are kept in joyride.cfg next to the overlay directory,
  * one `key=value` a line; JOYRIDE_RES, JOYRIDE_FILTER, JOYRIDE_SMOOTH and
  * JOYRIDE_SCALE override the file for one run without changing it.
  *
@@ -31,11 +33,24 @@
 /* the defaults: the desktop's size (set on loading), bilinear textures,
  * sharp scaling, fullscreen, smooth motion, the GPU renderer, the modern
  * controller, the HUD's size by the screen's, drive-bys as the game has
- * them, failed missions retried */
-joyride_settings joyride_cfg = { 0, 0, 1, 0, 1, 1, 1, 1, 0, 0, 1 };
+ * them, failed missions retried, V-Sync on, GTA2 in English, no cheats,
+ * GTA2 at its own 30 frames a second */
+joyride_settings joyride_cfg = { 0, 0, 1, 0, 1, 1, 1, 1, 0, 0, 1, 1, 'e', 0, 30 };
 static char g_path[4096];
 
 /* ---- settings file ------------------------------------------------------- */
+
+static int fps_valid(int f) { return f >= 120 ? 120 : f >= 60 ? 60 : 30; }
+
+static uint32_t cheat_bits(const char *list) {
+    char buf[256];
+    uint32_t bits = 0;
+    snprintf(buf, sizeof buf, "%s", list);
+    for (char *t = strtok(buf, ","); t; t = strtok(NULL, ","))
+        for (int i = 0; joyride_gta2_cheat_key(i); i++)
+            if (!strcmp(t, joyride_gta2_cheat_key(i))) bits |= 1u << i;
+    return bits;
+}
 
 void joyride_config_load(const char *path) {
     snprintf(g_path, sizeof g_path, "%s", path);
@@ -62,6 +77,10 @@ void joyride_config_load(const char *path) {
         else if (!strcmp(key, "hud")) joyride_cfg.hud = !strcmp(val, "auto") ? 0 : atoi(val) < 1 ? 1 : atoi(val) > 4 ? 4 : atoi(val);
         else if (!strcmp(key, "driveby")) joyride_cfg.driveby = !strcmp(val, "always");
         else if (!strcmp(key, "retry")) joyride_cfg.retry = atoi(val) != 0;
+        else if (!strcmp(key, "vsync")) joyride_cfg.vsync = atoi(val) != 0;
+        else if (!strcmp(key, "gta2_fps")) joyride_cfg.fps = fps_valid(atoi(val));
+        else if (!strcmp(key, "gta2_language") && val[0] >= 'a' && val[0] <= 'z') joyride_cfg.language = val[0];
+        else if (!strcmp(key, "gta2_cheats")) joyride_cfg.cheats = cheat_bits(val);   /* their names, by commas */
     }
     if (f) fclose(f);
 
@@ -82,6 +101,10 @@ void joyride_config_load(const char *path) {
     if ((e = getenv("JOYRIDE_RENDERER")) && *e) joyride_cfg.hwrender = !strcmp(e, "gpu");
     if ((e = getenv("JOYRIDE_DRIVEBY")) && *e) joyride_cfg.driveby = !strcmp(e, "always");
     if ((e = getenv("JOYRIDE_RETRY")) && *e) joyride_cfg.retry = *e != '0';
+    if ((e = getenv("JOYRIDE_VSYNC")) && *e) joyride_cfg.vsync = *e != '0';
+    if ((e = getenv("JOYRIDE_GTA2_CHEATS"))) joyride_cfg.cheats = cheat_bits(e);
+    if ((e = getenv("JOYRIDE_GTA2_FPS")) && *e) joyride_cfg.fps = fps_valid(atoi(e));
+    if ((e = getenv("JOYRIDE_GTA2_LANGUAGE")) && *e >= 'a' && *e <= 'z') joyride_cfg.language = *e;
     if ((e = getenv("JOYRIDE_HUD")) && *e) joyride_cfg.hud = !strcmp(e, "auto") ? 0 : atoi(e) < 1 ? 1 : atoi(e) > 4 ? 4 : atoi(e);
     if ((e = getenv("JOYRIDE_CONTROLLER")) && *e) joyride_cfg.controls_modern = strcmp(e, "classic") != 0;
     if ((e = getenv("JOYRIDE_SCALE")) && *e)
@@ -111,6 +134,13 @@ void joyride_config_save(void) {
     else fprintf(f, "hud=auto\n");
     fprintf(f, "driveby=%s\n", joyride_cfg.driveby ? "always" : "game");
     fprintf(f, "retry=%d\n", joyride_cfg.retry);
+    fprintf(f, "vsync=%d\n", joyride_cfg.vsync);
+    fprintf(f, "gta2_language=%c\n", joyride_cfg.language);
+    fprintf(f, "gta2_fps=%d\n", joyride_cfg.fps);
+    fprintf(f, "gta2_cheats=");
+    for (int i = 0, n = 0; joyride_gta2_cheat_key(i); i++)
+        if (joyride_cfg.cheats & (1u << i)) fprintf(f, "%s%s", n++ ? "," : "", joyride_gta2_cheat_key(i));
+    fprintf(f, "\n");
     fclose(f);
     rename(tmp, g_path);
 }
@@ -118,13 +148,38 @@ void joyride_config_save(void) {
 /* ---- the menu ------------------------------------------------------------ */
 
 /* in the order shown: the picture first, then the play */
-enum { ITEM_RES, ITEM_FULLSCREEN, ITEM_SCALING, ITEM_RENDERER, ITEM_FILTER, ITEM_SMOOTH, ITEM_HUD,
-       ITEM_CONTROLS, ITEM_DRIVEBY, ITEM_RETRY, ITEM_RESUME, ITEM_COUNT };
+enum { ITEM_RES, ITEM_FULLSCREEN, ITEM_SCALING, ITEM_VSYNC, ITEM_RENDERER, ITEM_FILTER, ITEM_SMOOTH, ITEM_FPS, ITEM_HUD,
+       ITEM_CONTROLS, ITEM_LANGUAGE, ITEM_DRIVEBY, ITEM_RETRY,
+       ITEM_CHEAT, ITEM_CHEAT_LAST = ITEM_CHEAT + 7,   /* GTA2's: as many as gta2.c has */
+       ITEM_RESUME, ITEM_COUNT };
 static const char *item_group(int i) {
-    return i == ITEM_RES ? "Graphics" : i == ITEM_CONTROLS ? "Gameplay" : NULL;
+    return i == ITEM_RES ? "Graphics" : i == ITEM_CONTROLS ? "Gameplay" : i == ITEM_CHEAT ? "Cheats" : NULL;
+}
+
+/* GTA2's languages: the letters of the gxt files it has, a name each */
+char joyride_gta2_languages[8] = "e";
+static const char *language_name(char c) {
+    switch (c) {
+    case 'e': return "English"; case 'f': return "French"; case 'g': return "German";
+    case 'i': return "Italian"; case 's': return "Spanish"; case 'j': return "Japanese";
+    default: return "?";
+    }
 }
 
 static int g_open, g_sel;
+
+/* GTA2 (joyride_game 2) has the items that mean something there: its
+ * picture is Direct3D's (no texture filter, motion smoothing or HUD size of
+ * joyride's), its drive-bys are its own and it keeps its own saves (no
+ * retry); its screen size and renderer are taken as it starts. */
+static int item_on(int i) {
+    if (i >= ITEM_CHEAT && i <= ITEM_CHEAT_LAST) return joyride_game == 2 && i - ITEM_CHEAT < joyride_gta2_cheat_count();
+    if (joyride_game != 2) return i != ITEM_LANGUAGE && i != ITEM_FPS;
+    return !(i == ITEM_SMOOTH || i == ITEM_HUD || i == ITEM_DRIVEBY || i == ITEM_RETRY);
+}
+static int restart_only(int i) { return joyride_game == 2 && (i == ITEM_RES || i == ITEM_RENDERER || i == ITEM_LANGUAGE); }
+static int g_start_res_w = -1, g_start_res_h, g_start_hw;   /* GTA2: as it started */
+static char g_start_lang;
 static int g_sizes[HLE_DD_MAX_MODES + 1][2], g_nsizes;   /* [0] = the game's own */
 static int g_size_i;                                    /* shown in the menu */
 
@@ -160,7 +215,7 @@ static char g_pmsg[160];
 
 void joyride_pause_toggle(void) {
     if (g_open && g_pause) { g_open = g_pause = 0; joyride_screen_refresh(); return; }
-    if (g_open || !joyride_pad_in_play()) return;
+    if (g_open || !(joyride_game == 2 ? joyride_gta2_in_play() : joyride_pad_in_play())) return;
     g_open = g_pause = 1, g_psel = P_CONTINUE, g_pmsg[0] = 0, g_pconfirm = 0;
     joyride_screen_refresh();
 }
@@ -168,6 +223,7 @@ void joyride_pause_toggle(void) {
 /* the items the cursor stops on: Save only where saving is allowed (shown
  * greyed if not) */
 static int pause_item_on(int i) {
+    if (i == P_SAVE && joyride_game == 2) return 0;          /* GTA2 saves itself */
     return i == P_SAVE ? joyride_savegame_can_save() : 1;
 }
 
@@ -209,24 +265,49 @@ static void set_open(int on) {
         list_sizes();
         g_size_i = size_index(joyride_cfg.res_w, joyride_cfg.res_h);
         g_sel = 0;
+        if (g_start_res_w < 0) g_start_res_w = joyride_cfg.res_w, g_start_res_h = joyride_cfg.res_h, g_start_hw = joyride_cfg.hwrender,
+                               g_start_lang = joyride_cfg.language;
     }
     joyride_screen_refresh();
 }
 
 static void change(int dir) {
+    if (g_sel >= ITEM_CHEAT && g_sel <= ITEM_CHEAT_LAST) {
+        joyride_cfg.cheats ^= 1u << (g_sel - ITEM_CHEAT);
+        joyride_config_save();
+        return;
+    }
     switch (g_sel) {
+    case ITEM_VSYNC:
+        joyride_cfg.vsync = !joyride_cfg.vsync;
+        joyride_screen_vsync(joyride_cfg.vsync);
+        joyride_config_save();
+        break;
+    case ITEM_FPS:
+        joyride_cfg.fps = dir > 0 ? (joyride_cfg.fps == 30 ? 60 : joyride_cfg.fps == 60 ? 120 : 30)
+                                  : (joyride_cfg.fps == 120 ? 60 : joyride_cfg.fps == 60 ? 30 : 120);
+        joyride_config_save();
+        break;
+    case ITEM_LANGUAGE: {
+        int n = (int)strlen(joyride_gta2_languages), k = 0;
+        if (n < 2) break;
+        for (int i = 0; i < n; i++) if (joyride_gta2_languages[i] == joyride_cfg.language) k = i;
+        joyride_cfg.language = joyride_gta2_languages[(k + dir + n) % n];
+        joyride_config_save();
+        break;
+    }
     case ITEM_RES:
         g_size_i = (g_size_i + dir + g_nsizes) % g_nsizes;
         break;
     case ITEM_FILTER:
         joyride_cfg.filter = !joyride_cfg.filter;
-        joyride_texfilter_set(joyride_cfg.filter);
+        if (joyride_game != 2) joyride_texfilter_set(joyride_cfg.filter);   /* GTA2: the GPU's samples (d3d_sdlgpu.c) */
         joyride_config_save();
         break;
     case ITEM_RENDERER:
         if (!joyride_cfg.hwrender && !joyride_screen_hwrender()) break;   /* no GPU path here */
         joyride_cfg.hwrender = !joyride_cfg.hwrender;
-        joyride_hwrender = joyride_cfg.hwrender;
+        if (joyride_game != 2) joyride_hwrender = joyride_cfg.hwrender;   /* GTA2: when it next starts */
         joyride_config_save();
         break;
     case ITEM_HUD:
@@ -272,15 +353,17 @@ static void apply_size(void) {
     if (w == joyride_cfg.res_w && h == joyride_cfg.res_h) return;
     joyride_cfg.res_w = w, joyride_cfg.res_h = h;
     joyride_config_save();
-    joyride_display_request(w, h);
+    if (joyride_game != 2) joyride_display_request(w, h);          /* GTA2: when it next starts (main.c) */
 }
+
+static int in_play(void) { return joyride_game == 2 ? joyride_gta2_in_play() : joyride_pad_in_play(); }
 
 int joyride_overlay_key(int sc, int down, int repeat) {
     if (g_asking && !g_open && (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER || sc == SDL_SCANCODE_ESCAPE)) {
         if (!down) g_asking = 0;                 /* the answer: to the game, then the question is over */
         return 0;
     }
-    if (sc == SDL_SCANCODE_ESCAPE && !g_open && joyride_pad_in_play()) {   /* Esc in play: our pause menu */
+    if (sc == SDL_SCANCODE_ESCAPE && !g_open && in_play()) {   /* Esc in play: our pause menu */
         if (down && !repeat) joyride_pause_toggle();
         return 1;
     }
@@ -288,7 +371,7 @@ int joyride_overlay_key(int sc, int down, int repeat) {
         if (down && !repeat && !g_pause) set_open(!g_open);
         return 1;
     }
-    if (sc == SDL_SCANCODE_F6 && !g_open && joyride_pad_in_play()) {   /* the game's pause key: ours */
+    if (sc == SDL_SCANCODE_F6 && !g_open && in_play()) {   /* the game's pause key: ours */
         if (down && !repeat) joyride_pause_toggle();
         return 1;
     }
@@ -297,8 +380,8 @@ int joyride_overlay_key(int sc, int down, int repeat) {
     if (g_pause) return pause_key(sc);
     switch (sc) {
     case SDL_SCANCODE_ESCAPE: set_open(0); break;
-    case SDL_SCANCODE_UP: g_sel = (g_sel + ITEM_COUNT - 1) % ITEM_COUNT; break;
-    case SDL_SCANCODE_DOWN: g_sel = (g_sel + 1) % ITEM_COUNT; break;
+    case SDL_SCANCODE_UP: do g_sel = (g_sel + ITEM_COUNT - 1) % ITEM_COUNT; while (!item_on(g_sel)); break;
+    case SDL_SCANCODE_DOWN: do g_sel = (g_sel + 1) % ITEM_COUNT; while (!item_on(g_sel)); break;
     case SDL_SCANCODE_LEFT: change(-1); break;
     case SDL_SCANCODE_RIGHT: change(1); break;
     case SDL_SCANCODE_RETURN: case SDL_SCANCODE_KP_ENTER: case SDL_SCANCODE_SPACE:
@@ -317,12 +400,13 @@ int joyride_overlay_key(int sc, int down, int repeat) {
 static void size_name(int i, char *out, size_t n) {
     int dw = 0, dh = 0;
     hle_screen_desktop(&dw, &dh);
-    if (!g_sizes[i][0]) snprintf(out, n, "1024 x 768 (the game's)");
+    if (!g_sizes[i][0]) snprintf(out, n, joyride_game == 2 ? "640 x 480 (the game's)" : "1024 x 768 (the game's)");
     else snprintf(out, n, "%d x %d%s", g_sizes[i][0], g_sizes[i][1], g_sizes[i][0] == dw && g_sizes[i][1] == dh ? " (desktop)" : "");
 }
 
 static void draw_pause(SDL_Renderer *r, float vw, float vh) {
-    const float pw = 32 * 8, ph = (P_COUNT + 8) * 12;
+    int rows = P_COUNT - (joyride_game == 2);                  /* GTA2: no Save */
+    const float pw = 32 * 8, ph = (rows + 8) * 12;
     SDL_FRect panel = { (vw - pw) / 2, (vh - ph) / 2, pw, ph };
     SDL_SetRenderDrawColor(r, 16, 16, 24, 235);
     SDL_RenderFillRect(r, &panel);
@@ -334,6 +418,7 @@ static void draw_pause(SDL_Renderer *r, float vw, float vh) {
     static const char *const label[P_COUNT] = { "Continue", "Save game", "Quit" };
     int can = joyride_savegame_can_save();
     for (int i = 0; i < P_COUNT; i++, y += 12) {
+        if (i == P_SAVE && joyride_game == 2) { y -= 12; continue; }
         if (i == g_psel) {
             SDL_FRect bar = { panel.x + 4, y - 2, pw - 8, 12 };
             SDL_SetRenderDrawColor(r, 70, 60, 10, 255);
@@ -399,7 +484,27 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
             break;
         case ITEM_FILTER:
             snprintf(label, 32, "Textures");
-            snprintf(val, 64, "%s", !joyride_cfg.filter ? "sharp" : joyride_texfilter == 2 ? "bilinear" : "bilinear (on the CPU)");
+            if (joyride_game == 2)
+                snprintf(val, 64, "%s", joyride_cfg.filter ? "bilinear (the game's)" : g_start_hw ? "sharp" : "sharp (GPU only)");
+            else snprintf(val, 64, "%s", !joyride_cfg.filter ? "sharp" : joyride_texfilter == 2 ? "bilinear" : "bilinear (on the CPU)");
+            break;
+        case ITEM_FPS:
+            snprintf(label, 32, "Frame rate");
+            if (joyride_cfg.fps == 30) snprintf(val, 64, "30 (the game's)");
+            else {
+                uint64_t ns = joyride_screen_frame_ns();
+                int hz = ns ? (int)(1000000000ull / ns) : 0;
+                if (hz && hz < joyride_cfg.fps) snprintf(val, 64, "%d (display: %d)", joyride_cfg.fps, hz >= 60 ? 60 : 30);
+                else snprintf(val, 64, "%d, smoothed", joyride_cfg.fps);
+            }
+            break;
+        case ITEM_VSYNC:
+            snprintf(label, 32, "V-Sync");
+            snprintf(val, 64, "%s", joyride_cfg.vsync ? "on" : "off (may tear)");
+            break;
+        case ITEM_LANGUAGE:
+            snprintf(label, 32, "Language");
+            snprintf(val, 64, "%s", language_name(joyride_cfg.language));
             break;
         case ITEM_SMOOTH:
             snprintf(label, 32, "Motion");
@@ -428,16 +533,33 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
         case ITEM_RESUME:
             snprintf(label, 32, "Resume");
             break;
+        default:
+            if (i >= ITEM_CHEAT && i <= ITEM_CHEAT_LAST && joyride_gta2_cheat_label(i - ITEM_CHEAT)) {
+                snprintf(label, 32, "%s", joyride_gta2_cheat_label(i - ITEM_CHEAT));
+                snprintf(val, 64, "%s", joyride_cfg.cheats & (1u << (i - ITEM_CHEAT)) ? "on" : "off");
+            }
+            break;
         }
     }
     int cols = 24;
+    for (int i = 0; i < ITEM_COUNT; i++) {                /* GTA2: what waits for its next start, said */
+        if (!restart_only(i) || !vals[i][0]) continue;
+        int changed = i == ITEM_RES ? (g_sizes[g_size_i][0] != g_start_res_w || g_sizes[g_size_i][1] != g_start_res_h)
+                    : i == ITEM_LANGUAGE ? joyride_cfg.language != g_start_lang
+                    : joyride_cfg.hwrender != g_start_hw;
+        if (changed && (i != ITEM_RES || (joyride_cfg.res_w == g_sizes[g_size_i][0] && joyride_cfg.res_h == g_sizes[g_size_i][1])))
+            strncat(vals[i], " (next start)", 63 - strlen(vals[i]));
+    }
+    int shown_n = 0;
+    for (int i = 0; i < ITEM_COUNT; i++) shown_n += item_on(i);
     for (int i = 0; i < ITEM_COUNT; i++) {
+        if (!item_on(i)) continue;
         int n = LABEL_COL + (int)strlen(vals[i]) + 4;
         if (n > cols) cols = n;
     }
     int groups = 0;
-    for (int i = 0; i < ITEM_COUNT; i++) groups += item_group(i) != NULL;
-    const float pw = (float)(cols * 8 + 24), ph = (float)(ITEM_COUNT * 12 + groups * 16 + 4 + 20 + 8 + 10 + 18);
+    for (int i = 0; i < ITEM_COUNT; i++) groups += item_on(i) && item_group(i) != NULL;
+    const float pw = (float)(cols * 8 + 24), ph = (float)(shown_n * 12 + groups * 16 + 4 + 20 + 8 + 10 + 18);
     SDL_FRect panel = { (vw - pw) / 2, (vh - ph) / 2, pw, ph };
     SDL_SetRenderDrawColor(r, 16, 16, 24, 235);
     SDL_RenderFillRect(r, &panel);
@@ -448,6 +570,7 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
     SDL_RenderDebugText(r, x, y, "joyride settings");
     y += 20;
     for (int i = 0; i < ITEM_COUNT; i++, y += 12) {
+        if (!item_on(i)) { y -= 12; continue; }
         if (item_group(i)) {                              /* a group's name */
             y += 4;
             SDL_SetRenderDrawColor(r, 150, 150, 150, 255);
@@ -479,6 +602,25 @@ void joyride_overlay_draw(uint32_t *bgra, int w, int h) {
 }
 
 /* ---- the frame's safe point ------------------------------------------------ */
+
+/* GTA2's (gta2_hooks.c, as a frame starts): the game held while the
+ * settings are open, as GTA's */
+void joyride_overlay_hold_point(void) {
+    if (!g_open) return;
+    joyride_game_hold(1);
+    while (g_open) {
+        hle_screen_pump();
+        joyride_screen_refresh();
+        SDL_Delay(16);
+    }
+    joyride_game_hold(0);
+    if (g_quit) {                                  /* the pause menu's Quit: the game's Esc, its question */
+        g_quit = 0, g_asking = 1;
+        joyride_screen_key(SDL_SCANCODE_ESCAPE, 1);
+        joyride_screen_key(SDL_SCANCODE_ESCAPE, 0);
+        g_asking = 1;
+    }
+}
 
 /* Spliced into the frame limiter (0x47DC80): between two frames of play,
  * the machine held. Applies a new screen size, and holds the game while

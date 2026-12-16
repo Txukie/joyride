@@ -30,6 +30,28 @@
  * point; the red arrow at 0x785110 when 0x78472C is set) as bright red
  * dots. The current city is the map file the game loaded ([0x6B3E88]); the
  * cities built are those the mission script names (London's uk\\uk.cmp too).
+ *
+ * GTA2 (joyride_game 2): the levels data\test1.seq names (GMPFile, STYFile),
+ * each map kept as maps-gta2/<gmp's name>.bmp, from
+ *
+ *   <level>.gmp  chunks ("GBMP", version; then 4-byte type, 4-byte size):
+ *               DMAP, the map: 256x256 u32 column offsets (in words), the
+ *               column words (height, offset; then a u32 block number for
+ *               each level from offset up to height), the blocks (12 bytes:
+ *               left, right, top, bottom, lid: a tile number in bits 0-9,
+ *               flat (colour 0 see-through) in 12, flip in 13, rotation in
+ *               14-15; arrows, slope).
+ *   <style>.sty  chunks ("GBST"): TILE, 64x64 8-bit tiles 16 to a 256x256
+ *               page; PPAL, the palettes, 64 to a 64 KB page (colour c of
+ *               palette p at c * 256 + p % 64 * 4, BGRA); PALX, a tile's
+ *               palette (tiles' palettes first).
+ *
+ * Each cell is its topmost lid, and through a flat one's see-through
+ * pixels the lids under it. The level in play is the map file the game
+ * loaded (its name at 0x5EC070); the player is the character's sprite
+ * (+0x14, +0x18; 16.14 blocks) or, in a car, the camera's target (camera
+ * +0x98, +0x9C); the dots are the game's arrows (17 at [0x672F40] + 0x1F18,
+ * 0x7C each, pointing at +0x44, +0x48), those the game drew last frame.
  */
 #include <ctype.h>
 #include <pthread.h>
@@ -38,6 +60,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <dirent.h>
 
 #include "win32hle.h"
 #include "joyride_hle.h"
@@ -84,6 +107,25 @@ static uint8_t *game_file(const char *name, size_t *n) {
     uint8_t *d = slurp(path, n);
     if (!d) { snprintf(path, sizeof path, "%s/GTADATA/%s", g_root, low); d = slurp(path, n); }
     if (!d) { snprintf(path, sizeof path, "%s/gtadata/%s", g_root, low); d = slurp(path, n); }
+    return d;
+}
+
+/* GTA2: data/<name>, whatever the case on disk */
+static uint8_t *data_file(const char *name, size_t *n) {
+    char path[4200], low[96];
+    size_t i = 0;
+    for (; name[i] && i < sizeof low - 1; i++) low[i] = (char)tolower((unsigned char)(name[i] == '\\' ? '/' : name[i]));
+    low[i] = 0;
+    snprintf(path, sizeof path, "%s/data/%s", g_root, low);
+    uint8_t *d = slurp(path, n);
+    if (d) return d;
+    char dir[4200];                                       /* a listing: the name in any case */
+    snprintf(dir, sizeof dir, "%s/data", g_root);
+    DIR *dd = opendir(dir);
+    struct dirent *e;
+    while (dd && (e = readdir(dd)))
+        if (!strcasecmp(e->d_name, low)) { snprintf(path, sizeof path, "%s/%s", dir, e->d_name); d = slurp(path, n); break; }
+    if (dd) closedir(dd);
     return d;
 }
 
@@ -194,13 +236,113 @@ static int build(const char *city, const char *out) {
     return 1;
 }
 
+/* ---- GTA2 ---- */
+/* a chunk of a GBMP / GBST file: its data and size, or NULL */
+static const uint8_t *chunk(const uint8_t *d, size_t n, const char *type, uint32_t *size) {
+    for (size_t i = 6; i + 8 <= n;) {
+        uint32_t len = u32(d + i + 4);
+        if ((size_t)len > n - i - 8) return NULL;
+        if (!memcmp(d + i, type, 4)) { *size = len; return d + i + 8; }
+        i += 8 + (size_t)len;
+    }
+    return NULL;
+}
+
+static int build2(const char *gmpname, const char *styname, const char *out) {
+    size_t gn, sn;
+    uint8_t *gmp = data_file(gmpname, &gn), *sty = data_file(styname, &sn);
+    uint32_t dsz = 0, tsz = 0, psz = 0, xsz = 0;
+    const uint8_t *dm = gmp && gn > 6 && !memcmp(gmp, "GBMP", 4) ? chunk(gmp, gn, "DMAP", &dsz) : NULL;
+    const uint8_t *tiles = sty && sn > 6 && !memcmp(sty, "GBST", 4) ? chunk(sty, sn, "TILE", &tsz) : NULL;
+    const uint8_t *ppal = tiles ? chunk(sty, sn, "PPAL", &psz) : NULL, *palx = tiles ? chunk(sty, sn, "PALX", &xsz) : NULL;
+    if (!dm || dsz < 262148 + 4 || !tiles || !ppal || !palx) { free(gmp), free(sty); return 0; }
+    uint32_t cw = u32(dm + 262144);
+    if ((size_t)cw * 4 + 262148 + 4 > dsz) { free(gmp), free(sty); return 0; }
+    const uint8_t *cols = dm + 262148;
+    uint32_t nb = u32(cols + (size_t)cw * 4);
+    const uint8_t *blks = cols + (size_t)cw * 4 + 4;
+    if ((size_t)(blks - dm) + (size_t)nb * 12 > dsz) { free(gmp), free(sty); return 0; }
+    uint32_t ntiles = tsz / 4096;
+
+    uint8_t *rgb = calloc((size_t)MAPPX * MAPPX, 3);
+    for (int cy = 0; cy < 256; cy++)
+        for (int cx = 0; cx < 256; cx++) {
+            uint32_t o = u32(dm + 4 * (cy * 256 + cx));
+            if (o >= cw) continue;
+            uint32_t w0 = u32(cols + 4 * (size_t)o);
+            int height = w0 & 0xFF, off = (w0 >> 8) & 0xFF;
+            uint16_t lids[8];
+            int nl = 0;
+            for (int z = height - 1; z >= off && nl < 8; z--) {          /* from the top down, through flat ones */
+                if (o + 1 + (uint32_t)(z - off) >= cw) continue;
+                uint32_t bi = u32(cols + 4 * (size_t)(o + 1 + (uint32_t)(z - off)));
+                if (bi >= nb) continue;
+                uint16_t lid = u16(blks + (size_t)bi * 12 + 8);
+                if (!(lid & 0x3FF) || (lid & 0x3FF) >= ntiles || (lid & 0x3FF) >= xsz / 2) continue;
+                lids[nl++] = lid;
+                if (!(lid & 0x1000)) break;
+            }
+            if (!nl) continue;
+            for (int oy = 0; oy < CELL; oy++)
+                for (int ox = 0; ox < CELL; ox++) {
+                    unsigned r = 0, g = 0, bl = 0, cnt = 0;
+                    for (int sy = 0; sy < 64 / CELL; sy++)
+                        for (int sx = 0; sx < 64 / CELL; sx++)
+                            for (int k = 0; k < nl; k++) {
+                                uint16_t lid = lids[k];
+                                uint32_t t = lid & 0x3FF;
+                                int u = ox * (64 / CELL) + sx, v = oy * (64 / CELL) + sy, tmp;
+                                if (lid & 0x2000) u = 63 - u;
+                                for (int q = 0; q < ((lid >> 14) & 3); q++) tmp = u, u = 63 - v, v = tmp;
+                                uint8_t i = tiles[(size_t)(t / 16) * 65536 + ((t % 16) / 4 * 64 + (size_t)v) * 256 + (t % 4) * 64 + (size_t)u];
+                                if (!i && (lid & 0x1000)) continue;          /* see-through: the lid under it */
+                                uint32_t p = u16(palx + 2 * t);
+                                size_t c = (size_t)(p / 64) * 65536 + (size_t)i * 256 + (p % 64) * 4;
+                                if (c + 3 > psz) break;
+                                bl += ppal[c], g += ppal[c + 1], r += ppal[c + 2], cnt++;
+                                break;
+                            }
+                    uint8_t *o3 = rgb + (((size_t)cy * CELL + oy) * MAPPX + (size_t)cx * CELL + ox) * 3;
+                    if (cnt) o3[0] = (uint8_t)(r / cnt), o3[1] = (uint8_t)(g / cnt), o3[2] = (uint8_t)(bl / cnt);
+                }
+        }
+    write_bmp(out, rgb, MAPPX, MAPPX);
+    free(rgb), free(gmp), free(sty);
+    return 1;
+}
+
+/* GTA2's levels: test1.seq's GMPFile and STYFile, each pair once */
+static char g_sty[MAXCITY][64];
+static void find_levels(void) {
+    size_t n;
+    uint8_t *seq = data_file("test1.seq", &n);
+    g_ncity = 0;
+    if (!seq) return;
+    char *t = malloc(n + 1);
+    memcpy(t, seq, n), t[n] = 0;
+    free(seq);
+    char gmp[64] = "";
+    for (char *line = strtok(t, "\r\n"); line; line = strtok(NULL, "\r\n")) {
+        char key[32], val[64];
+        if (sscanf(line, " %31[A-Za-z] = %63s", key, val) != 2) continue;
+        if (!strcasecmp(key, "GMPFile")) snprintf(gmp, sizeof gmp, "%s", val);
+        else if (!strcasecmp(key, "STYFile") && gmp[0] && g_ncity < MAXCITY) {
+            int seen = 0;
+            for (int c = 0; c < g_ncity; c++) seen |= !strcasecmp(g_city[c], gmp);
+            if (!seen) snprintf(g_city[g_ncity], sizeof g_city[0], "%s", gmp), snprintf(g_sty[g_ncity++], sizeof g_sty[0], "%s", val);
+            gmp[0] = 0;
+        }
+    }
+    free(t);
+}
+
 /* a map file's name as the picture's: lower case, folders joined by '_',
  * no ".cmp" ("uk\\uk.cmp" -> "uk_uk") */
 static void city_key(const char *name, char *out, size_t n) {
     size_t j = 0;
     for (size_t i = 0; name[i] && j + 1 < n; i++) {
         char c = (char)tolower((unsigned char)name[i]);
-        if (c == '.' && !strncasecmp(name + i, ".cmp", 4)) break;
+        if (c == '.' && (!strncasecmp(name + i, ".cmp", 4) || !strncasecmp(name + i, ".gmp", 4))) break;
         out[j++] = c == '\\' || c == '/' ? '_' : isalnum((unsigned char)c) ? c : '_';
     }
     out[j] = 0;
@@ -253,8 +395,8 @@ static void check_format(void) {
 
 static void *build_all(void *arg) {
     (void)arg;
-    find_cities();
-    check_format();
+    if (joyride_game == 2) find_levels();
+    else find_cities(), check_format();
     for (int i = 0; i < g_ncity; i++) {
         char path[4200], key[64];
         struct stat st;
@@ -263,7 +405,7 @@ static void *build_all(void *arg) {
         if (stat(path, &st) == 0) continue;
         char tmp[4300];
         snprintf(tmp, sizeof tmp, "%s.tmp", path);
-        if (build(g_city[i], tmp)) { rename(tmp, path); fprintf(stderr, "[map] built %s\n", path); }
+        if (joyride_game == 2 ? build2(g_city[i], g_sty[i], tmp) : build(g_city[i], tmp)) { rename(tmp, path); fprintf(stderr, "[map] built %s\n", path); }
         else fprintf(stderr, "[map] could not build the %s map\n", g_city[i]);
     }
     return NULL;
@@ -273,7 +415,8 @@ static void *build_all(void *arg) {
 void joyride_map_init(const char *install_root, const char *data_dir) {
     snprintf(g_root, sizeof g_root, "%s", install_root);
     const char *prof = getenv("JOYRIDE_PROFILE");          /* a game of its own (main.c): its own maps */
-    if (prof && *prof && !strchr(prof, '/') && strcmp(prof, ".") && strcmp(prof, ".."))
+    if (joyride_game == 2) snprintf(g_dir, sizeof g_dir, "%s/maps-gta2", data_dir);
+    else if (prof && *prof && !strchr(prof, '/') && strcmp(prof, ".") && strcmp(prof, ".."))
         snprintf(g_dir, sizeof g_dir, "%s/maps-%.64s", data_dir, prof);
     else snprintf(g_dir, sizeof g_dir, "%s/maps", data_dir);
     mkdir(g_dir, 0755);
@@ -290,12 +433,15 @@ int joyride_map_open(void) { return g_open; }
 /* the city now: the map file the game loaded, as its picture's name */
 static int city(char *key, size_t n) {
     char name[64] = { 0 };
+    uint32_t at = joyride_game == 2 ? 0x5EC070u : 0x6B3E88u;      /* GTA2: "data\\wil.gmp" */
     for (int i = 0; i < 63; i++) {
-        name[i] = (char)MEM8(0x6B3E88 + i);
+        name[i] = (char)MEM8(at + (uint32_t)i);
         if (!name[i]) break;
     }
     if (!name[0]) return 0;
-    city_key(name, key, n);
+    const char *b = name;
+    if (joyride_game == 2) for (const char *q = name; *q; q++) if (*q == '\\' || *q == '/') b = q + 1;
+    city_key(b, key, n);
     return key[0] != 0;
 }
 
@@ -336,7 +482,25 @@ static int pos_car(uint32_t id, float *x, float *y) {
 
 /* Dots, in map units (0..1 across the city): the player's, then up to
  * `max` objectives. Returns how many objectives. */
+static int gta2_dots(float player[2], float obj[][2], int max) {
+    uint32_t pl = joyride_gta2_player(), cam = MEM32(0x5E3CC4u), x = 0, y = 0;
+    uint32_t ped = pl >= 0x10000u ? MEM32(pl + 0x168) : 0, spr = ped >= 0x10000u ? MEM32(ped + 0x80) : 0;
+    if (spr >= 0x10000u && MEM32(spr + 8) == ped) x = MEM32(spr + 0x14), y = MEM32(spr + 0x18);     /* on foot */
+    else if (cam) x = MEM32(cam + 0x98), y = MEM32(cam + 0x9C);                                    /* in a car */
+    player[0] = (float)(int32_t)x / 16384.0f / 256.0f, player[1] = (float)(int32_t)y / 16384.0f / 256.0f;
+    uint32_t hud = MEM32(0x672F40u);
+    int n = 0;
+    for (int i = 0; hud >= 0x10000u && i < 17 && n < max; i++) {
+        uint32_t a = hud + 0x1F18u + (uint32_t)i * 0x7Cu;
+        int32_t ax = (int32_t)MEM32(a + 0x44), ay = (int32_t)MEM32(a + 0x48);
+        if (!(joyride_gta2_arrows_shown() & (1u << i)) || (!ax && !ay)) continue;   /* the ones on screen (gta2.c) */
+        obj[n][0] = (float)ax / 16384.0f / 256.0f, obj[n][1] = (float)ay / 16384.0f / 256.0f, n++;
+    }
+    return n;
+}
+
 int joyride_map_dots(float player[2], float obj[][2], int max) {
+    if (joyride_game == 2) return gta2_dots(player, obj, max);
     uint32_t rec = 0x74F160u + MEM32(0x74F83C) * 444u;
     float x = 0, y = 0;
     uint32_t st = MEM32(rec + 0xA4), id = MEM32(rec + 0xA8);

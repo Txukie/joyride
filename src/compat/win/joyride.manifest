@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- joyride.exe's manifest: MinGW's default one (long paths, no elevation),
+     and UTF-8 as its code page (Windows 10 1903 and later), so its "ANSI"
+     text - getenv, fopen, its arguments, compat_win.c's paths, what it hands
+     SDL and ffmpeg (which take UTF-8) - holds any user name: in the system's
+     code page one beyond it was ????, and the game found none of its files.
+     Linked as gcc's default-manifest.o (manifest.rc, CMakeLists.txt). -->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
+ <asmv3:application>
+  <asmv3:windowsSettings xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">
+   <longPathAware>true</longPathAware>
+  </asmv3:windowsSettings>
+  <asmv3:windowsSettings xmlns:ws2019="http://schemas.microsoft.com/SMI/2019/WindowsSettings">
+   <ws2019:activeCodePage>UTF-8</ws2019:activeCodePage>
+  </asmv3:windowsSettings>
+ </asmv3:application>
+ <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
+  <security>
+   <requestedPrivileges>
+    <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+   </requestedPrivileges>
+  </security>
+ </trustInfo>
+</assembly>

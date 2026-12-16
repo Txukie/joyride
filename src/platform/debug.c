@@ -103,6 +103,7 @@ static void watch_cars(void) {
 
 /* each game step (from the input reader, 0x433141) */
 void joyride_debug_step(uint32_t word) {
+    if (joyride_game != 1) return;                    /* GTA1's memory (GTA2: none of it) */
     step_t *s = &g_steps[g_ns++ % NSTEP];
     memset(s, 0, sizeof *s);
     uint32_t r = rec();
@@ -131,6 +132,7 @@ void joyride_debug_step(uint32_t word) {
 /* each frame drawn (smooth.c, after the camera is placed for it), and each
  * frame presented (the presenter) */
 void joyride_debug_frame(int kind, int32_t t, uint64_t slot_ns) {
+    if (joyride_game != 1) return;                    /* GTA1's memory (GTA2: none of it) */
     frame_t *f = &g_frames[g_nf++ % NFRAME];
     uint32_t r = rec();
     f->ns = SDL_GetTicksNS(), f->slot_ns = slot_ns, f->step = g_step, f->t = t, f->kind = kind;
@@ -149,6 +151,7 @@ static void save_memory(const char *dir) {
 }
 
 void joyride_debug_report(void) {
+    if (joyride_game != 1) return;                    /* GTA1's memory (GTA2: none of it) */
 #ifdef JOYRIDE_RELEASE
     return;                                              /* not in releases */
 #endif
@@ -346,6 +349,7 @@ static void swap_model(uint32_t c, int model) {
 }
 
 void joyride_debug_give(void) {
+    if (joyride_game != 1) return;                    /* GTA1's memory (GTA2: none of it) */
 #ifdef JOYRIDE_RELEASE
     return;                                              /* not in releases */
 #endif

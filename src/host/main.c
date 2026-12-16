@@ -3,14 +3,18 @@
  *
  *   joyride [--strict] <game install dir>
  *
- * The install dir is the folder holding WINO/ and GTADATA/ (Steam or the
- * Rockstar Classics release). The original executable is read from it at
- * start-up for its data sections; its code is the lifted C linked into us.
- * Nothing in the install is modified: files the game writes (saves, config)
- * go to an overlay directory under the user's data dir.
+ * GTA (and London): the install dir is the folder holding WINO/ and
+ * GTADATA/ (Steam or the Rockstar Classics release). GTA2: the folder
+ * holding gta2.exe and data/. Which game is the one whose lifted code is
+ * linked in (only GTA2's has d3ddll.dll's, at 0x00E01000). The original
+ * executable is read from it at start-up for its data sections; its code
+ * is the lifted C linked into us. Nothing in the install is modified:
+ * files the game writes (saves, config) go to an overlay directory under
+ * the user's data dir.
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <signal.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +30,9 @@
 #include "joyride_hle.h"
 
 #define EXE_NAME "Grand Theft Auto.exe"
+#define GTA2_EXE "gta2.exe"
+
+int joyride_game = 1;
 
 static int is_dir(const char *p) {
     struct stat st;
@@ -46,6 +53,14 @@ static void mkdirs(const char *path) {
 
 /* Defaults for what GTA Settings.exe would write, used only before the
  * game has saved a registry of its own in the overlay. */
+/* GTA2's: what "gta2 manager.exe" writes (videoname, rendername: the DLLs
+ * it draws with, lifted with it) before the game first runs. */
+#define GTA2_KEY "SOFTWARE\\DMA Design Ltd\\GTA2"
+static void gta2_seed_registry(void) {
+    hle_reg_set_string(HKLM, GTA2_KEY "\\Screen", "videoname", "dmavideo.dll");
+    hle_reg_set_string(HKLM, GTA2_KEY "\\Screen", "rendername", "d3ddll.dll");
+}
+
 static void joyride_seed_registry(void) {
     hle_reg_set_dword(HKLM, GTA_KEY, "Language", 0);           /* English */
     /* "Control 0".."Control 9": DirectInput scan codes (>0xFF: joystick),
@@ -124,16 +139,69 @@ static int g_snap_left;
 
 static void mem_snapshot(uint32_t t) {
     if (g_snap_left <= 0 || t < g_snap_from_ms) return;
-    static int n;
+    static int n, skip;
+    if (skip-- > 0) return;                                             /* JOYRIDE_MEMSNAP_EVERY=<frames> apart */
+    skip = getenv("JOYRIDE_MEMSNAP_EVERY") ? atoi(getenv("JOYRIDE_MEMSNAP_EVERY")) - 1 : 0;
     char path[PATH_MAX + 32];
     snprintf(path, sizeof path, "%s/mem_%04d.bin", g_snap_dir, n++);
     FILE *f = fopen(path, "wb");
-    if (f) { fwrite(hle_ptr(0x4AB000), 1, 0x791000 - 0x4AB000, f); fclose(f); }
+    uint32_t lo = joyride_game == 2 ? 0x57C000u : 0x4AB000u, hi = joyride_game == 2 ? 0x678000u : 0x791000u;   /* GTA2: .data, .bss */
+    const char *rg = getenv("JOYRIDE_MEMSNAP_RANGE");                 /* "<lo>-<hi>": another range (the heap) */
+    if (rg) { char *e; uint32_t l = (uint32_t)strtoul(rg, &e, 0); if (*e == '-') lo = l, hi = (uint32_t)strtoul(e + 1, NULL, 0); }
+    if (f) { fwrite(hle_ptr(lo), 1, hi - lo, f); fclose(f); }
     g_snap_left--;
+}
+
+/* JOYRIDE_POKE="<addr>:<value>[,...]": write those words at every frame
+ * (finding what a variable does), from JOYRIDE_POKE_FROM=<s> until
+ * JOYRIDE_POKE_UNTIL=<s> */
+static void pokes(void) {
+    static int n = -1;
+    static uint32_t at[8], val[8];
+    if (n < 0) {
+        n = 0;
+        const char *e = getenv("JOYRIDE_POKE");
+        while (e && *e && n < 8) {
+            char *end;
+            at[n] = (uint32_t)strtoul(e, &end, 0);
+            if (*end != ':') break;
+            val[n++] = (uint32_t)strtoul(end + 1, &end, 0);
+            e = *end == ',' ? end + 1 : end;
+        }
+    }
+    static uint32_t from = UINT32_MAX;                                  /* JOYRIDE_POKE_FROM=<s>: not before (the heap's addresses) */
+    if (from == UINT32_MAX) from = getenv("JOYRIDE_POKE_FROM") ? (uint32_t)(atof(getenv("JOYRIDE_POKE_FROM")) * 1000) : 0;
+    if (hle_ticks_ms() - g_start_ms < from) return;
+    static uint32_t until = UINT32_MAX;                                 /* JOYRIDE_POKE_UNTIL=<s>: and not after */
+    if (until == UINT32_MAX) until = getenv("JOYRIDE_POKE_UNTIL") ? (uint32_t)(atof(getenv("JOYRIDE_POKE_UNTIL")) * 1000) : UINT32_MAX - 1;
+    if (hle_ticks_ms() - g_start_ms > until) return;
+    for (int i = 0; i < n; i++) MEM32(at[i]) = val[i];
 }
 
 static void frame_hook(const uint8_t *px, int w, int h, int pitch, int bpp) {
     uint32_t now = hle_ticks_ms();
+    pokes();
+    static int trapped;                                  /* JOYRIDE_TRAP_AT=<s>: stop there, for a debugger */
+    if (!trapped && getenv("JOYRIDE_TRAP_AT") && now - g_start_ms >= (uint32_t)(atof(getenv("JOYRIDE_TRAP_AT")) * 1000)) {
+        trapped = 1;
+#ifdef SIGTRAP
+        raise(SIGTRAP);
+#else
+        __builtin_trap();                                /* Windows: no SIGTRAP */
+#endif
+    }
+    if (joyride_game == 2) joyride_gta2_log_frame();   /* JOYRIDE_GTA2_LOG (pad_gta2.c) */
+    if (joyride_game == 2) {                         /* JOYRIDE_FPS=1: frames shown a second (GTA1's: ddraw_extra.c) */
+        static int on = -1, n;
+        static uint32_t t0;
+        if (on < 0) on = getenv("JOYRIDE_FPS") && atoi(getenv("JOYRIDE_FPS"));
+        if (on && ++n && now - t0 >= 5000) {
+            static uint32_t s0;
+            uint32_t st = MEM32(0x5E5BF8u);
+            if (t0) fprintf(stderr, "[joyride] %.1f fps, %.1f steps a second\n", n * 1000.0 / (now - t0), (st - s0) * 1000.0 / (now - t0));
+            t0 = now, n = 0, s0 = st;
+        }
+    }
     run_script(now - g_start_ms);
     mem_snapshot(now - g_start_ms);
     if (g_quit_after_ms && now - g_start_ms > g_quit_after_ms) {
@@ -191,6 +259,7 @@ static void frame_hook(const uint8_t *px, int w, int h, int pitch, int bpp) {
  * and its own city maps (map.c); the settings stay shared. */
 static void overlay_dir(char *out, size_t n) {
     const char *xdg = getenv("XDG_DATA_HOME"), *home = getenv("HOME"), *p = getenv("JOYRIDE_PROFILE");
+    if ((!p || !*p) && joyride_game == 2) p = "gta2";                /* GTA2's saves are not GTA's */
 #ifdef _WIN32
     if (!xdg || !*xdg) xdg = getenv("LOCALAPPDATA");       /* Windows: %LOCALAPPDATA%\joyride */
 #endif
@@ -198,6 +267,114 @@ static void overlay_dir(char *out, size_t n) {
     if (p && *p && !strchr(p, '/') && strcmp(p, ".") && strcmp(p, "..")) snprintf(suffix, sizeof suffix, "-%.64s", p);
     if (xdg && *xdg) snprintf(out, n, "%s/joyride/overlay%s", xdg, suffix);
     else snprintf(out, n, "%s/.local/share/joyride/overlay%s", home ? home : ".", suffix);
+}
+
+static void dev_switches(void) {
+    g_dump_dir = getenv("JOYRIDE_DUMP");
+    if (g_dump_dir) mkdirs(g_dump_dir);
+    if (getenv("JOYRIDE_QUIT_AFTER")) g_quit_after_ms = (uint32_t)atoi(getenv("JOYRIDE_QUIT_AFTER")) * 1000u;
+    g_start_ms = hle_ticks_ms();
+    if (getenv("JOYRIDE_KEYS")) parse_keys(getenv("JOYRIDE_KEYS"));
+    hle_screen_frame_hook = frame_hook;
+    if (getenv("JOYRIDE_MEMSNAP")) {
+        char spec[PATH_MAX];
+        snprintf(spec, sizeof spec, "%s", getenv("JOYRIDE_MEMSNAP"));
+        char *a = strrchr(spec, ':');
+        if (a) { *a = 0; g_snap_left = atoi(a + 1); }
+        char *b = strrchr(spec, ':');
+        if (b) { *b = 0; g_snap_from_ms = (uint32_t)(atof(b + 1) * 1000.0); }
+        snprintf(g_snap_dir, sizeof g_snap_dir, "%s", spec);
+        mkdirs(g_snap_dir);
+    }
+}
+
+/* GTA2: run from its folder (C:\gta2.exe, C:\data\...), drawing through its
+ * own two DLLs, lifted with it (modules.c). */
+static int gta2_main(const char *root, int strict) {
+    char exe[PATH_MAX + 32], overlay[PATH_MAX], datadir[PATH_MAX + 8], cfgfile[PATH_MAX + 32], regfile[PATH_MAX + 32];
+    snprintf(exe, sizeof exe, "%s/%s", root, GTA2_EXE);
+    if (access(exe, R_OK) != 0) { fprintf(stderr, "joyride: %s has no %s\n", root, GTA2_EXE); return 66; }
+    overlay_dir(overlay, sizeof overlay);
+    mkdirs(overlay);
+    hle_set_drive('C', root);
+    hle_set_overlay(root, overlay);
+    if (chdir(root) != 0) { perror(root); return 66; }
+    hle_set_command_line("\"C:\\" GTA2_EXE "\"");
+
+    joyride_lifted_dll("dmavideo.dll");
+    joyride_lifted_dll("d3ddll.dll");
+    win32hle_register(joyride_modules);   /* first registration of a name wins */
+    win32hle_register(joyride_mss);       /* Miles, as GTA's, with GTA2's ADPCM streams */
+    win32hle_register(joyride_dplay);
+    joyride_gta2_init();                  /* before win32hle's: some of its names are GTA2's own here */
+    recomp_host_init();
+
+    dev_switches();
+    int headless = getenv("JOYRIDE_HEADLESS") && atoi(getenv("JOYRIDE_HEADLESS"));
+    if (hle_screen_open("joyride", 0, headless) != 0) {
+        fprintf(stderr, "joyride: cannot open the screen\n");
+        return 69;
+    }
+    snprintf(cfgfile, sizeof cfgfile, "%s/../joyride.cfg", overlay);
+    joyride_config_load(cfgfile);
+    snprintf(datadir, sizeof datadir, "%s/..", overlay);
+    if (!joyride_cfg.vsync) joyride_screen_vsync(0);
+    joyride_screen_scaling(joyride_cfg.scaling);
+    if (joyride_cfg.fullscreen && !headless) joyride_screen_fullscreen(1);
+    /* Direct3D on the GPU at the window's size (or JOYRIDE_GPU_DUMP_SIZE's,
+     * headless); JOYRIDE_D3D=cpu, or the software renderer, keeps it on the CPU */
+    const char *d3d = getenv("JOYRIDE_D3D");
+    if (joyride_cfg.hwrender && !(d3d && !strcmp(d3d, "cpu"))) {
+        int pw, ph;
+        joyride_screen_pixels(&pw, &ph);
+        const char *vs = getenv("JOYRIDE_GPU_DUMP_SIZE");
+        if ((!pw || !ph) && !(vs && sscanf(vs, "%dx%d", &pw, &ph) == 2)) pw = 1920, ph = 1080;
+        joyride_d3d_output(pw, ph);
+        joyride_d3d_gpu_enable(joyride_screen_device());
+    }
+
+    snprintf(regfile, sizeof regfile, "%s/registry.txt", overlay);
+    int fresh = access(regfile, F_OK) != 0;
+    hle_reg_load(regfile);
+    if (fresh) gta2_seed_registry();
+    /* the screen size: joyride's (the desktop's unless set; 640x480 "as the
+     * game has it"), GTA2's own each start. The game draws its city to any
+     * size and shape (more of it, sideways, on a wider screen), its menus at
+     * 640x480; a change in F1 is the next start's. */
+    /* At most 1600 rows: d3ddll keeps a pointer a row in a table with room
+     * for 1700 (0xE43F40, filled by 0xE02690 unchecked), and a taller screen
+     * writes over its state (the menus' text, green and the chosen line
+     * gone, after a game at 2160). Halved until it fits: the GPU renderer
+     * draws it at the window's size all the same. */
+    {
+        uint32_t w = joyride_cfg.res_w ? (uint32_t)joyride_cfg.res_w : 640u;
+        uint32_t h = joyride_cfg.res_w ? (uint32_t)joyride_cfg.res_h : 480u;
+        while (h > 1600u) w = (w / 2u) & ~1u, h = (h / 2u) & ~1u;
+        if (w != (uint32_t)joyride_cfg.res_w && joyride_cfg.res_w)
+            fprintf(stderr, "[joyride] GTA2 draws at %ux%u (the game's limit), shown at %dx%d\n", w, h, joyride_cfg.res_w, joyride_cfg.res_h);
+        hle_reg_set_dword(HKLM, GTA2_KEY "\\Screen", "full_width", w);
+        hle_reg_set_dword(HKLM, GTA2_KEY "\\Screen", "full_height", h);
+    }
+    /* the language: one of the text files the install has (data/<letter>.gxt;
+     * Steam's: English and Spanish), GTA2's own registry letter each start */
+    {
+        int n = 0;
+        for (const char *c = "efgisj"; *c && n < 7; c++) {
+            char gxt[PATH_MAX + 32];
+            snprintf(gxt, sizeof gxt, "%s/data/%c.gxt", root, *c);
+            if (access(gxt, R_OK) == 0) joyride_gta2_languages[n++] = *c;
+        }
+        joyride_gta2_languages[n] = 0;
+        if (!n) joyride_gta2_languages[0] = 'e', joyride_gta2_languages[1] = 0;
+        if (!strchr(joyride_gta2_languages, joyride_cfg.language)) joyride_cfg.language = joyride_gta2_languages[0];
+        char lang[2] = { joyride_cfg.language, 0 };
+        hle_reg_set_string(HKLM, GTA2_KEY "\\Option", "language", lang);
+    }
+    int rc = strict ? recomp_host_boot(exe) : recomp_host_boot_permissive(exe);
+    if (rc) { fprintf(stderr, "joyride: boot failed (%d)\n", rc); return 70; }
+    fprintf(stderr, "[joyride] GTA2: install %s, overlay %s\n", root, overlay);
+    joyride_map_init(root, datadir);                     /* builds the levels' maps the first time (map.c) */
+    return (int)recomp_host_run();
 }
 
 int main(int argc, char **argv) {
@@ -210,6 +387,8 @@ int main(int argc, char **argv) {
 
     char root[PATH_MAX], wino[PATH_MAX], exe[PATH_MAX + 32], overlay[PATH_MAX];
     if (!realpath(argv[a], root)) { perror(argv[a]); return 66; }
+    joyride_game = recomp_lookup(0x00E01000u) ? 2 : 1;                 /* d3ddll.dll's code is GTA2's */
+    if (joyride_game == 2) return gta2_main(root, strict);
     snprintf(wino, sizeof wino, "%s/WINO", root);
     if (!is_dir(wino)) { fprintf(stderr, "joyride: %s has no WINO folder\n", root); return 66; }
     snprintf(exe, sizeof exe, "%s/%s", wino, EXE_NAME);
@@ -240,22 +419,7 @@ int main(int argc, char **argv) {
     win32hle_register(joyride_dplay);
     recomp_host_init();
 
-    g_dump_dir = getenv("JOYRIDE_DUMP");
-    if (g_dump_dir) mkdirs(g_dump_dir);
-    if (getenv("JOYRIDE_QUIT_AFTER")) g_quit_after_ms = (uint32_t)atoi(getenv("JOYRIDE_QUIT_AFTER")) * 1000u;
-    g_start_ms = hle_ticks_ms();
-    if (getenv("JOYRIDE_KEYS")) parse_keys(getenv("JOYRIDE_KEYS"));
-    if (getenv("JOYRIDE_MEMSNAP")) {
-        char spec[PATH_MAX];
-        snprintf(spec, sizeof spec, "%s", getenv("JOYRIDE_MEMSNAP"));
-        char *a = strrchr(spec, ':');
-        if (a) { *a = 0; g_snap_left = atoi(a + 1); }
-        char *b = strrchr(spec, ':');
-        if (b) { *b = 0; g_snap_from_ms = (uint32_t)(atof(b + 1) * 1000.0); }
-        snprintf(g_snap_dir, sizeof g_snap_dir, "%s", spec);
-        mkdirs(g_snap_dir);
-    }
-    hle_screen_frame_hook = frame_hook;
+    dev_switches();
     /* JOYRIDE_HEADLESS=1: no window (scripted runs, CI). */
     int headless = getenv("JOYRIDE_HEADLESS") && atoi(getenv("JOYRIDE_HEADLESS"));
     if (hle_screen_open("joyride", 0, headless) != 0) {
@@ -269,6 +433,7 @@ int main(int argc, char **argv) {
     char cfgfile[PATH_MAX + 32];
     snprintf(cfgfile, sizeof cfgfile, "%s/../joyride.cfg", overlay);
     joyride_config_load(cfgfile);
+    if (!joyride_cfg.vsync) joyride_screen_vsync(0);
     char datadir[PATH_MAX + 8];
     snprintf(datadir, sizeof datadir, "%s/..", overlay);
     joyride_map_init(root, datadir);                     /* builds the city maps the first time */

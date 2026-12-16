@@ -3,7 +3,7 @@
 (lift.py's gen/, made from their own executable) compiled and linked to
 joyride's runtime, which comes prebuilt (the AppImage, the Windows bundle).
 
-  link_game.py <the runtime's folder> [--cc <C compiler>] [-o <out>]
+  link_game.py <the runtime's folder> [--game gta1|gta2] [--cc <C compiler>] [-o <out>]
 
 The runtime's folder has link.json, written when it was built (by
 tools/appimage.sh, tools/windows-bundle.sh), saying how its system links:
@@ -17,7 +17,15 @@ tools/appimage.sh, tools/windows-bundle.sh), saying how its system links:
     "beside": [...] }       files copied beside the exe (Windows: its DLLs)
 
 The compiler: --cc, else CC, else the folder's cc/joyride-cc(.cmd), else
-gcc. Output: build/joyride(.exe) in joyride's source folder.
+gcc. Output, in joyride's source folder: GTA (gen/wino) as build/joyride(.exe),
+GTA2 (gen/gta2) as build/joyride-gta2(.exe).
+
+On Windows the assembler and linker (binutils) take their paths in the
+system's code page, and a user name beyond it (in joyride's folder,
+%LOCALAPPDATA%, and TEMP) reached them as ????. So: run from the objects'
+folder with paths relative to it, -pipe (no temporary .s), and TEMP, if it
+is such a path, %ProgramData%/joyride/tmp (the linker's own temporary files:
+it makes a relative TEMP whole again).
 """
 import concurrent.futures
 import json
@@ -32,7 +40,7 @@ ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
 def main(argv):
     args = list(argv[1:])
     opt = {}
-    for flag in ('--cc', '-o'):
+    for flag in ('--cc', '-o', '--game'):
         if flag in args:
             i = args.index(flag)
             opt[flag] = args[i + 1]
@@ -52,25 +60,47 @@ def main(argv):
     if os.sep in cc or '/' in cc:
         cc = os.path.abspath(cc)                         # Windows starts a program by a full path only
 
-    gen = os.path.join(ROOT, 'gen', 'wino', 'recomp')
+    game = opt.get('--game', 'gta1')
+    if game not in ('gta1', 'gta2'):
+        sys.exit(__doc__)
+    gen = os.path.join(ROOT, 'gen', 'wino' if game == 'gta1' else 'gta2', 'recomp')
     srcs = sorted(os.path.join(gen, f) for f in os.listdir(gen) if f.endswith('.c')) if os.path.isdir(gen) else []
     if not srcs:
         sys.exit(f'no generated code in {gen}: run tools/lift.py first')
-    objdir = os.path.join(ROOT, 'build', 'gen')
+    objdir = os.path.join(ROOT, 'build', 'gen' if game == 'gta1' else 'gen-gta2')
     os.makedirs(objdir, exist_ok=True)
-    out = opt.get('-o') or os.path.join(ROOT, 'build', how.get('exe', 'joyride'))
+    exe = how.get('exe', 'joyride')
+    if game == 'gta2':
+        exe = exe.replace('joyride', 'joyride-gta2')
+    out = opt.get('-o') or os.path.join(ROOT, 'build', exe)
     pcr = os.path.join(ROOT, 'external', 'pcrecomp')
 
-    # the lifted game: -O1, quietly, as CMakeLists.txt's joyride_gen
-    base = [cc, '-O1', '-w', '-DRECOMP_MEM_BASE=0x100000000000ull',
+    env = dict(os.environ)
+    if os.name == 'nt':
+        try:
+            os.environ.get('TEMP', '').encode('mbcs', 'strict')
+        except UnicodeEncodeError:
+            tmp = os.path.join(os.environ.get('PROGRAMDATA', 'C:\\ProgramData'), 'joyride', 'tmp')
+            os.makedirs(tmp, exist_ok=True)
+            env.update(TMP=tmp, TEMP=tmp)
+
+    def rel(p):                                          # from objdir, where it can be (not across drives)
+        try:
+            return os.path.relpath(p, objdir)
+        except ValueError:
+            return p
+
+    # the lifted game: -O1, quietly, as CMakeLists.txt's joyride_gen (its
+    # defines too: the x87 stack as the runtime has it)
+    base = [cc, '-O1', '-w', '-pipe', '-DRECOMP_MEM_BASE=0x100000000000ull', '-DRECOMP_X87_RING',
             '-I', os.path.join(pcr, 'runtime', 'recomp32'), '-I', gen,
             '-include', os.path.join(gen, 'recomp_funcs.h'),
             '-include', os.path.join(ROOT, 'src', 'hle', 'texfilter_inline.h')] + how.get('cflags', [])
     print(f'compiling the game ({len(srcs)} files)'); sys.stdout.flush()
 
     def one(src):
-        obj = os.path.join(objdir, os.path.splitext(os.path.basename(src))[0] + '.o')
-        r = subprocess.run(base + ['-c', src, '-o', obj], capture_output=True, text=True)
+        obj = os.path.splitext(os.path.basename(src))[0] + '.o'
+        r = subprocess.run(base + ['-c', src, '-o', obj], cwd=objdir, env=env, capture_output=True, text=True)
         return src, obj, r.returncode, r.stderr
     objs = []
     with concurrent.futures.ThreadPoolExecutor(os.cpu_count() or 4) as ex:
@@ -82,11 +112,11 @@ def main(argv):
             objs.append(obj)
 
     # joyride's runtime and what it links to, as its system does
-    sub = lambda v: v.replace('{rt}', rt)                 # the folder, where a flag wants a path
-    libs = [sub(l) if l.startswith('-') else os.path.join(rt, sub(l)) for l in how.get('libs', [])]
+    sub = lambda v: v.replace('{rt}', rel(rt))            # the folder, where a flag wants a path
+    libs = [sub(l) if l.startswith('-') else rel(os.path.join(rt, l.replace('{rt}', rt))) for l in how.get('libs', [])]
     os.makedirs(os.path.dirname(out), exist_ok=True)
     print(f'linking {out}'); sys.stdout.flush()
-    r = subprocess.run([cc, '-o', out] + objs + libs + [sub(f) for f in how.get('ldflags', [])])
+    r = subprocess.run([cc, '-pipe', '-o', rel(out)] + objs + libs + [sub(f) for f in how.get('ldflags', [])], cwd=objdir, env=env)
     if r.returncode:
         sys.exit('the link failed')
     for f in how.get('beside', []):                       # what it needs beside it (Windows: its DLLs)

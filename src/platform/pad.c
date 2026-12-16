@@ -362,6 +362,16 @@ void joyride_pad_poll(void) {
         joyride_screen_key(SDL_SCANCODE_F1, 0);
     }
     int menus = joyride_overlay_open() || !g_play_ms || now - g_play_ms > 300;
+    if (joyride_game == 2) {                                 /* GTA2: in play, its controls (pad_gta2.c) */
+        menus = joyride_overlay_open() || !joyride_gta2_in_play();
+        if (!menus) {
+            float ax[6] = { p.lx, p.ly, p.rx, p.ry, p.lt, p.rt };
+            joyride_gta2_pad(ax, p.buttons, pressed);
+            prev = p.buttons; held_dir = -1;
+            return;
+        }
+        joyride_gta2_pad_release();
+    }
     if (!menus) { prev = p.buttons; held_dir = -1; return; }
 
     static const SDL_Scancode arrow[4] = { SDL_SCANCODE_UP, SDL_SCANCODE_DOWN, SDL_SCANCODE_LEFT, SDL_SCANCODE_RIGHT };
@@ -385,6 +395,12 @@ void joyride_pad_poll(void) {
         { SDL_GAMEPAD_BUTTON_EAST, SDL_SCANCODE_ESCAPE },                    /* B: back */
     };
     uint32_t released = prev & ~p.buttons;
+    if (joyride_game == 2 && joyride_gta2_prompt() && (pressed & BTN(SDL_GAMEPAD_BUTTON_START))) {
+        joyride_screen_key(SDL_SCANCODE_ESCAPE, 1);          /* GTA2's quit prompt: Start plays on, as Esc */
+        joyride_screen_key(SDL_SCANCODE_ESCAPE, 0);
+        prev = p.buttons;
+        return;
+    }
     for (size_t i = 0; i < sizeof k_keys / sizeof *k_keys; i++) {
         if (pressed & BTN(k_keys[i].button)) joyride_screen_key(k_keys[i].key, 1);
         if (released & BTN(k_keys[i].button)) joyride_screen_key(k_keys[i].key, 0);
