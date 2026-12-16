@@ -37,6 +37,39 @@ import sys
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 
 
+def ascii_runtime(rt, cc):
+    """Windows: the runtime (and the compiler in it) where the linker can
+    find them. GCC reads its own paths in UTF-8, but collect2 and ld take
+    theirs in the system's code page: joyride unzipped into a folder beyond
+    it (Cyrillic under a Western one) gave "collect2: cannot find 'ld'". A
+    junction does not do (GCC finds its way back to the real folder), so a
+    copy, once: %ProgramData%/joyride/rt-<hash>, made again when the
+    runtime changes (its link.json)."""
+    try:
+        (rt + (cc or '')).encode('mbcs', 'strict')
+        return rt, cc
+    except UnicodeEncodeError:
+        pass
+    import hashlib
+    with open(os.path.join(rt, 'link.json'), 'rb') as f:
+        stamp = hashlib.sha1(f.read() + rt.encode('utf-8')).hexdigest()
+    base = os.path.join(os.environ.get('PROGRAMDATA', 'C:\\ProgramData'), 'joyride')
+    copy = os.path.join(base, 'rt-' + stamp[:10])
+    try:
+        copy.encode('mbcs', 'strict')
+    except UnicodeEncodeError:
+        return rt, cc                                    # nowhere better
+    if not os.path.isfile(os.path.join(copy, '.made')):
+        print(f'copying the runtime and compiler to {copy} (once: its own folder is beyond the code page)'); sys.stdout.flush()
+        shutil.rmtree(copy, ignore_errors=True)
+        shutil.copytree(rt, copy)
+        with open(os.path.join(copy, '.made'), 'w') as f:
+            f.write(rt + '\n')
+    if cc and os.path.normcase(os.path.abspath(cc)).startswith(os.path.normcase(rt) + os.sep):
+        cc = os.path.join(copy, os.path.relpath(cc, rt))
+    return copy, cc
+
+
 def main(argv):
     args = list(argv[1:])
     opt = {}
@@ -83,6 +116,7 @@ def main(argv):
             tmp = os.path.join(os.environ.get('PROGRAMDATA', 'C:\\ProgramData'), 'joyride', 'tmp')
             os.makedirs(tmp, exist_ok=True)
             env.update(TMP=tmp, TEMP=tmp)
+        rt, cc = ascii_runtime(rt, cc)
 
     def rel(p):                                          # from objdir, where it can be (not across drives)
         try:
@@ -102,17 +136,36 @@ def main(argv):
         obj = os.path.splitext(os.path.basename(src))[0] + '.o'
         r = subprocess.run(base + ['-c', src, '-o', obj], cwd=objdir, env=env, capture_output=True, text=True)
         return src, obj, r.returncode, r.stderr
-    objs = []
+    objs, again = [], []
     with concurrent.futures.ThreadPoolExecutor(os.cpu_count() or 4) as ex:
         for src, obj, code, err in ex.map(one, srcs):
             if code:
-                sys.stdout.write(err[-3000:])
-                sys.exit(f'cannot compile {os.path.basename(src)}')
+                again.append(src)
+                continue
             print(f'  {os.path.basename(src)}'); sys.stdout.flush()
             objs.append(obj)
+    # a file that failed among the others, once more on its own: GTA's are
+    # big (40 MB of assembly each), and eight at once ran short (under Wine
+    # the compiler's output reached the assembler cut off)
+    for src in again:
+        src, obj, code, err = one(src)
+        if code:
+            sys.stdout.write(err[-3000:])
+            sys.exit(f'cannot compile {os.path.basename(src)}')
+        print(f'  {os.path.basename(src)} (on its own)'); sys.stdout.flush()
+        objs.append(obj)
+    objs.sort()
 
     # joyride's runtime and what it links to, as its system does
-    sub = lambda v: v.replace('{rt}', rel(rt))            # the folder, where a flag wants a path
+    # the folder, where a flag wants a path: whole (GCC searches a relative
+    # -B for nothing: joyride.exe linked without its UTF-8 manifest), unless
+    # the code page cannot hold it
+    def sub(v):
+        try:
+            rt.encode('mbcs' if os.name == 'nt' else 'utf-8', 'strict')
+            return v.replace('{rt}', rt)
+        except UnicodeEncodeError:
+            return v.replace('{rt}', rel(rt))
     libs = [sub(l) if l.startswith('-') else rel(os.path.join(rt, l.replace('{rt}', rt))) for l in how.get('libs', [])]
     os.makedirs(os.path.dirname(out), exist_ok=True)
     print(f'linking {out}'); sys.stdout.flush()
